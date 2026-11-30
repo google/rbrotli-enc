@@ -78,10 +78,11 @@ impl<'a> BitWriter<'a> {
         self.bytes_written += bytes_in_buffer;
     }
 
-    /// Writes up to 64 bits of data to this BitWriter.
+    /// Writes up to 63 bits of data to this BitWriter.
+    /// Any bits in `bits` in positions greater or equal to `count` must be 0.
     ///
     /// For correctness, the caller must guarantee that the call to write(count, bits)
-    /// immediately following any number of calls to `write_unchecked_upto64` is such that
+    /// immediately following any number of calls to `write_unchecked_upto63` is such that
     /// `self.bits_in_buffer + count < 64`. This can be done for example by calling
     /// `self.write(0, 0)` after verifying that `self.bits_in_buffer < 64`.
     ///
@@ -92,9 +93,10 @@ impl<'a> BitWriter<'a> {
     /// At least 8 bytes must be available in the buffer of this BitWriter. Must ensure that
     /// bits_in_buffer < 64 after calling this method before calling any other methods on
     /// this BitWriter.
-    /// This is automatic if `count` is at most 64.
+    /// This is automatic if `count` is at most 63.
     #[inline]
-    pub unsafe fn write_unchecked_upto64(&mut self, count: usize, bits: u64) {
+    pub unsafe fn write_unchecked_upto63(&mut self, count: usize, bits: u64) {
+        debug_assert!(count <= 63);
         debug_assert!(bits & !((1u64 << count) - 1) == 0);
         self.bit_buffer |= bits << self.bits_in_buffer;
         let shift = 64 - self.bits_in_buffer;
@@ -133,7 +135,7 @@ impl<'a> BitWriter<'a> {
     /// interpreted as `ELEMENTS` (count, bits) pairs which are written into the BitWriter.
     /// This function might panic if the BitWriter is not guaranteed to have enough space
     /// for writing `64*ELEMENTS*iter.len()` bits, or if the `count` values returned are
-    /// above 64.
+    /// above 63.
     #[inline(always)]
     pub fn write_foreach<const ELEMENTS: usize, F, ITER, T, C, B>(&mut self, iter: ITER, f: F)
     where
@@ -172,7 +174,7 @@ impl<'a> BitWriter<'a> {
                 unsafe {
                     drop_guard
                         .0
-                        .write_unchecked_upto64(c.into() as usize, b.into());
+                        .write_unchecked_upto63(c.into() as usize, b.into());
                 }
             }
         }
@@ -199,3 +201,149 @@ use bounded_utils::{BoundedIterable, BoundedIterator};
 #[cfg(feature = "bounded-utils")]
 // SAFETY: BoundedIterator always knows its exact length.
 unsafe impl<T: BoundedIterable> GuaranteedSizeIterator for BoundedIterator<T> {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct SliceIter<'a, T>(slice::Iter<'a, T>);
+
+    impl<'a, T> Iterator for SliceIter<'a, T> {
+        type Item = &'a T;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            self.0.next()
+        }
+
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            self.0.size_hint()
+        }
+    }
+
+    impl<T> ExactSizeIterator for SliceIter<'_, T> {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+    }
+
+    // SAFETY: `slice::Iter` always yields exactly `len()` items.
+    unsafe impl<T> GuaranteedSizeIterator for SliceIter<'_, T> {}
+
+    fn oracle_encode<'a>(ops: &[(usize, u64)], out: &'a mut [u8]) -> &'a [u8] {
+        let mut len = 0usize;
+        let mut acc = 0u128;
+        let mut bits_in_acc = 0usize;
+        for &(count, bits) in ops {
+            assert!(count <= 63);
+            assert_eq!(bits >> count, 0);
+            acc |= (bits as u128) << bits_in_acc;
+            bits_in_acc += count;
+            while bits_in_acc >= 8 {
+                out[len] = acc as u8;
+                len += 1;
+                acc >>= 8;
+                bits_in_acc -= 8;
+            }
+        }
+        if bits_in_acc != 0 {
+            out[len] = acc as u8;
+            len += 1;
+        }
+        &out[..len]
+    }
+
+    #[test]
+    fn test_write_unchecked_upto63_exhaustive() {
+        let patterns = [0u64, u64::MAX, 0x0123_4567_89ab_cdef];
+        let mut expected_buf = [0u8; 32];
+        let mut buf = [0u8; 32];
+
+        for init_bits in 0..64usize {
+            let prefix_mask = (1u64 << init_bits) - 1;
+            let prefix_bits = 0xdead_beef_cafe_babe & prefix_mask;
+            for count in 0..=63usize {
+                let mask = (1u64 << count) - 1;
+                for &pat in &patterns {
+                    let test_bits = pat & mask;
+                    let tail_bits = 0xa5u64;
+
+                    let expected = if init_bits > 0 {
+                        oracle_encode(
+                            &[(init_bits, prefix_bits), (count, test_bits), (8, tail_bits)],
+                            &mut expected_buf,
+                        )
+                    } else {
+                        oracle_encode(&[(count, test_bits), (8, tail_bits)], &mut expected_buf)
+                    };
+
+                    let mut bw = BitWriter::new(&mut buf);
+                    if init_bits > 0 {
+                        // SAFETY: `buf` has 32 >= 8 bytes available, and `init_bits < 64` keeps
+                        // `bits_in_buffer < 64`.
+                        unsafe { bw.write_unchecked_upto63(init_bits, prefix_bits) };
+                    }
+                    // SAFETY: `buf` has 32 - 8 = 24 >= 8 bytes remaining, and `count <= 63` keeps
+                    // `bits_in_buffer < 64`.
+                    unsafe { bw.write_unchecked_upto63(count, test_bits) };
+                    bw.write(0, 0);
+                    bw.write(8, tail_bits);
+                    assert_eq!(
+                        bw.finalize(),
+                        expected,
+                        "mismatch for init_bits={init_bits}, count={count}, pat={pat:#x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_write_foreach_upto63() {
+        let chunks: &[([u64; 4], [u64; 4])] = &[
+            (
+                [63, 63, 63, 63],
+                [
+                    0x0123_4567_89ab_cdef & ((1 << 63) - 1),
+                    (1 << 63) - 1,
+                    0,
+                    0x7edc_ba98_7654_3210,
+                ],
+            ),
+            ([0, 1, 63, 17], [0, 1, 0x5555_5555_5555_5555, 0x1_5555]),
+        ];
+
+        for &(pre_c, pre_b) in &[(0usize, 0u64), (3, 0b101)] {
+            let mut ops = Vec::new();
+            if pre_c > 0 {
+                ops.push((pre_c, pre_b));
+            }
+            for &(cs, bs) in chunks {
+                for i in 0..4 {
+                    ops.push((cs[i] as usize, bs[i]));
+                }
+            }
+            ops.push((8, 0x3c));
+            let mut expected_buf = [0u8; 128];
+            let expected = oracle_encode(&ops, &mut expected_buf);
+
+            let mut buf = [0u8; 128];
+            let mut bw = BitWriter::new(&mut buf);
+            if pre_c > 0 {
+                bw.write(pre_c, pre_b);
+            }
+            bw.write_foreach(SliceIter(chunks.iter()), |&x| x);
+            bw.write(8, 0x3c);
+            assert_eq!(bw.finalize(), expected);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "count <= 63")]
+    fn test_write_unchecked_upto63_panics_on_64() {
+        let mut buf = [0u8; 32];
+        let mut bw = BitWriter::new(&mut buf);
+        // SAFETY: Buffer has 32 >= 8 bytes; testing that debug builds reject `count == 64`.
+        unsafe { bw.write_unchecked_upto63(64, 0) };
+    }
+}

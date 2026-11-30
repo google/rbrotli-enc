@@ -306,6 +306,13 @@ impl MetablockData {
     fn write_bits(&mut self, bw: &mut BitWriter) {
         let get_sym_mask = _mm256_set1_epi16(!SYMBOL_MASK as i16);
         const _: () = assert!(SYMBOL_MASK == 0x8000);
+        // Each entry in `self.symbol_or_nbits` is either a Huffman symbol (built with
+        // `max_len = 15`, so <= 15 bits) or a raw extra-bits chunk (clamped to <= 16 bits).
+        // Because IAC extra bits are <= 48 bits (<= 3 chunks), distance extra bits are <= 22 bits
+        // for `WSIZE < 2^24` (<= 2 chunks), and trailing IAC extra bits are <= 24 bits
+        // (<= 2 chunks), and every run of raw-bit chunks is separated on both sides by a Huffman
+        // symbol (<= 15 bits), any 4 consecutive entries summed into a lane of `nbits64` total at
+        // most 16 + 16 + 16 + 15 = 63 bits.
         bw.write_foreach(
             BoundedUsize::<{ SYMBOL_BUF_SIZE - 16 }>::iter(0, self.num_syms.get() / 16, 16),
             |i| {
