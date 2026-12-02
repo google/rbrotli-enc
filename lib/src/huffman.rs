@@ -78,7 +78,7 @@ impl<'a> HuffmanCode<'a> {
         assert!(max_len < 16);
         assert!(counts.len() <= (1 << max_len));
         assert!(counts.iter().all(|x| *x < (1u32 << 30)));
-        let total: u32 = counts.iter().sum();
+        let total: u64 = counts.iter().map(|&c| c as u64).sum();
         assert_ne!(total, 0);
 
         let n = counts.len();
@@ -88,7 +88,7 @@ impl<'a> HuffmanCode<'a> {
         let singleton = counts
             .iter()
             .enumerate()
-            .find(|(_, c)| **c == total)
+            .find(|(_, c)| **c as u64 == total)
             .map(|(idx, _)| idx as u16);
 
         if n <= 1 {
@@ -99,25 +99,26 @@ impl<'a> HuffmanCode<'a> {
             return (remainder, HuffmanCode { code: b, singleton });
         }
 
-        let mut min_count = 1;
+        let mut min_count = 1u64;
         'retry: loop {
             // TODO: possibly suboptimal/slow on long skewed distributions.
             let mut parent = Vec::with_capacity(2 * n - 1);
             parent.resize(n, None);
-            let mut raw_counts = Vec::with_capacity(n);
+            let mut raw_counts: Vec<(u64, u32)> = Vec::with_capacity(n);
             for (i, count) in counts.iter().copied().enumerate() {
                 if count != 0 {
-                    raw_counts.push((min_count.max(count), i as u32));
+                    raw_counts.push((min_count.max(count as u64), i as u32));
                 }
             }
             raw_counts.sort_unstable_by_key(|f| Reverse(*f));
-            let mut additional_nodes = vec![(0u32, 0u32); 0];
+            let mut additional_nodes: Vec<(u64, u32)> = vec![(0u64, 0u32); 0];
             additional_nodes.reserve(n);
             let mut first_addn_node = 0;
             while raw_counts.len() + additional_nodes.len() - first_addn_node > 1 {
                 let left = if first_addn_node < additional_nodes.len()
-                    && additional_nodes[first_addn_node]
-                        < raw_counts.last().copied().unwrap_or((u32::MAX, 0))
+                    && raw_counts
+                        .last()
+                        .is_none_or(|&r| additional_nodes[first_addn_node] < r)
                 {
                     let v = additional_nodes[first_addn_node];
                     first_addn_node += 1;
@@ -126,8 +127,9 @@ impl<'a> HuffmanCode<'a> {
                     raw_counts.pop().unwrap()
                 };
                 let right = if first_addn_node < additional_nodes.len()
-                    && additional_nodes[first_addn_node]
-                        < raw_counts.last().copied().unwrap_or((u32::MAX, 0))
+                    && raw_counts
+                        .last()
+                        .is_none_or(|&r| additional_nodes[first_addn_node] < r)
                 {
                     let v = additional_nodes[first_addn_node];
                     first_addn_node += 1;
@@ -354,5 +356,23 @@ impl ContextMap {
             );
         }
         bw.write(1, 0b0); // no MTF.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_from_counts_large_sum_no_u32_overflow() {
+        // Large counts whose sum exceeds u32::MAX.
+        let large_counts = [(1u32 << 29); 16];
+        let mut buf = vec![HuffmanCodeEntry::default(); 32];
+        let (_, code) = HuffmanCode::from_counts(&large_counts, 15, &mut buf);
+        assert!(code.singleton.is_none());
+        assert_eq!(code.code.len(), 16);
+        for entry in code.code {
+            assert_eq!(entry.len, 4);
+        }
     }
 }
