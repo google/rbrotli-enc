@@ -96,6 +96,7 @@ impl<'a> BitWriter<'a> {
     /// This is automatic if `count` is at most 63.
     #[inline]
     pub unsafe fn write_unchecked_upto63(&mut self, count: usize, bits: u64) {
+        debug_assert!(self.bits_in_buffer < 64);
         debug_assert!(count <= 63);
         debug_assert!(bits & !((1u64 << count) - 1) == 0);
         self.bit_buffer |= bits << self.bits_in_buffer;
@@ -144,16 +145,7 @@ impl<'a> BitWriter<'a> {
         C: Into<u64>,
         B: Into<u64>,
     {
-        struct DropGuard<'a, 'b>(&'b mut BitWriter<'a>);
-        impl<'a, 'b> Drop for DropGuard<'a, 'b> {
-            fn drop(&mut self) {
-                assert!(self.0.bits_in_buffer < 64);
-                self.0.write(0, 0);
-            }
-        }
-
-        let drop_guard = DropGuard(self);
-
+        assert!(self.bits_in_buffer < 64);
         let required_len = iter
             .len()
             .checked_mul(ELEMENTS.checked_mul(8).unwrap())
@@ -161,11 +153,27 @@ impl<'a> BitWriter<'a> {
             .checked_add(8)
             .unwrap();
         assert!(
-            drop_guard.0.buf.len()
-                >= required_len
-                    .checked_add(drop_guard.0.bytes_written)
-                    .unwrap()
+            self.buf.len()
+                >= required_len.checked_add(self.bytes_written).unwrap()
         );
+
+        struct DropGuard<'a, 'b>(&'b mut BitWriter<'a>);
+        impl<'a, 'b> Drop for DropGuard<'a, 'b> {
+            fn drop(&mut self) {
+                if self.0.bits_in_buffer >= 64 {
+                    self.0.bits_in_buffer = 0;
+                    self.0.bit_buffer = 0;
+                    if !std::thread::panicking() {
+                        panic!("BitWriter bits_in_buffer exceeded 63");
+                    }
+                } else {
+                    self.0.write(0, 0);
+                }
+            }
+        }
+
+        let drop_guard = DropGuard(self);
+
         for t in iter {
             let (count, bits) = f(t);
             for (c, b) in count.into_iter().zip(bits.into_iter()) {
@@ -345,5 +353,14 @@ mod tests {
         let mut bw = BitWriter::new(&mut buf);
         // SAFETY: Buffer has 32 >= 8 bytes; testing that debug builds reject `count == 64`.
         unsafe { bw.write_unchecked_upto63(64, 0) };
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_write_foreach_undersized_buf_panics_cleanly() {
+        let mut buf = [0u8; 4];
+        let mut bw = BitWriter::new(&mut buf);
+        let items: &[([u64; 1], [u64; 1])] = &[([1], [1])];
+        bw.write_foreach(SliceIter(items.iter()), |&x| x);
     }
 }
