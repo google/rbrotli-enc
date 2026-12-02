@@ -167,10 +167,12 @@ impl<'a> Header<'a> {
         bw.write(1, self.islast as u64);
         if self.islast {
             bw.write(1, self.islastempty as u64);
-        }
-        if self.islastempty {
-            bw.zero_pad_to_byte();
-            return;
+            if self.islastempty {
+                bw.zero_pad_to_byte();
+                return;
+            }
+        } else {
+            assert!(!self.islastempty);
         }
         match self.len {
             0 => panic!("invalid 0 len"),
@@ -188,10 +190,14 @@ impl<'a> Header<'a> {
             }
             _ => panic!("invalid len {}", self.len),
         }
-        bw.write(1, self.isuncompressed as u64);
-        if self.isuncompressed {
-            bw.zero_pad_to_byte();
-            return;
+        if !self.islast {
+            bw.write(1, self.isuncompressed as u64);
+            if self.isuncompressed {
+                bw.zero_pad_to_byte();
+                return;
+            }
+        } else {
+            assert!(!self.isuncompressed);
         }
         self.literals.write(bw);
         self.insert_and_copy.write(bw);
@@ -258,5 +264,35 @@ mod tests {
             assert!(bits < (1u64 << eb_len));
             assert_eq!(SYM_OFFSET[sym] + bits, count as u64);
         }
+    }
+
+    #[test]
+    fn test_header_write_islast_non_empty_omits_isuncompressed() {
+        let mut iac_buf = [HuffmanCodeEntry::default(); 2];
+        let mut lit_buf = [HuffmanCodeEntry::default(); 2];
+        let mut dist_buf = [HuffmanCodeEntry::default(); 2];
+        let header = Header {
+            islast: true,
+            islastempty: false,
+            len: 1,
+            isuncompressed: false,
+            context_mode: vec![ContextMode::LSB6],
+            literals_codes: vec![HuffmanCode::from_counts(&[1], 15, &mut lit_buf).1],
+            insert_and_copy_codes: vec![HuffmanCode::from_counts(&[1], 15, &mut iac_buf).1],
+            distance_codes: vec![HuffmanCode::from_counts(&[1], 15, &mut dist_buf).1],
+            ..Default::default()
+        };
+        let mut out = [0u8; 32];
+        let mut bw = BitWriter::new(&mut out);
+        header.write(&mut bw);
+        let bytes = bw.finalize();
+        // Bitstream for islast=1, islastempty=0, len=1 (mnibbles=00, len-1=0 in 16 bits),
+        // NO isuncompressed bit, followed by 3 singleton block counts (0, 0, 0),
+        // npostfix=0 (2b), ndirect=0 (4b), context_mode=LSB6 (2b),
+        // ntrees_l=1 (1b), ntrees_d=1 (1b), 3 singleton Huffman codes (0b0001 + 0).
+        // Total = 1 + 1 + 2 + 16 + 3 + 2 + 4 + 2 + 1 + 1 + 12 = 45 bits (6 bytes).
+        // If an extra `isuncompressed` bit had been emitted at bit 20, the codes would shift
+        // left by 1 bit (`[0x01, 0x00, 0x00, 0x00, 0x44, 0x04]`).
+        assert_eq!(bytes, &[0x01, 0x00, 0x00, 0x00, 0x22, 0x02]);
     }
 }
