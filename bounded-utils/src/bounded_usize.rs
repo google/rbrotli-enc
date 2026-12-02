@@ -74,14 +74,23 @@ macro_rules! make_bounded_type {
                 }
             }
 
-            pub fn sub<const NEW_BOUND: usize, const SUB: usize>(
+            /// Subtracts `SUB` from `self`, tightening the upper bound to `NEW_BOUND`.
+            ///
+            /// ```compile_fail
+            /// use bounded_utils::BoundedUsize;
+            /// let _ = BoundedUsize::<100>::MAX.sub::<0, 1>();
+            /// ```
+            pub const fn sub<const NEW_BOUND: usize, const SUB: usize>(
                 &self,
             ) -> Option<$BoundedType<NEW_BOUND>> {
                 const {
-                    assert!(MAX as u128 >= NEW_BOUND as u128 + SUB as u128);
+                    assert!(MAX as u128 <= NEW_BOUND as u128 + SUB as u128);
                     assert!(SUB <= $ty::MAX as usize);
                 }
-                self.0.checked_sub(SUB as $ty).map(|x| $BoundedType(x))
+                match self.0.checked_sub(SUB as $ty) {
+                    Some(x) => Some($BoundedType(x)),
+                    None => None,
+                }
             }
 
             pub const fn widen<const NEW_BOUND: usize>(&self) -> $BoundedType<NEW_BOUND> {
@@ -151,5 +160,15 @@ impl<const BOUND: usize> From<BoundedU32<BOUND>> for BoundedUsize<BOUND> {
     fn from(value: BoundedU32<BOUND>) -> Self {
         const _: () = assert!(std::mem::size_of::<u32>() <= std::mem::size_of::<usize>());
         BoundedUsize(value.0 as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sub_allows_wider_bound() {
+        assert_eq!(BoundedUsize::<10>::MAX.sub::<10, 1>().unwrap().get(), 9);
     }
 }
