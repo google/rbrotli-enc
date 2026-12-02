@@ -23,12 +23,17 @@ macro_rules! is_x86_feature_detected {
     };
 }
 
-#[safe_arch_entrypoint("sse2")]
-fn entrypoint_ignores_shadowed_macro(x: i32) -> i32 {
+fn inner_fn(x: i32) -> i32 {
     x + 1
 }
 
+#[safe_arch_entrypoint("sse2")]
+fn entrypoint_ignores_shadowed_macro(mut x: i32, _: u8, (a, b): (i32, i32)) -> i32 {
+    x += a + b;
+    inner_fn(x)
+}
+
 #[test]
-fn test_safe_arch_entrypoint_ignores_shadowed_macro() {
-    assert_eq!(entrypoint_ignores_shadowed_macro(41), 42);
+fn test_safe_arch_entrypoint_patterns_and_hygiene() {
+    assert_eq!(entrypoint_ignores_shadowed_macro(10, 99, (3, 4)), 18);
 }

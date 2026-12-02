@@ -63,6 +63,20 @@ pub fn safe_arch_entrypoint(args: TokenStream, input: TokenStream) -> TokenStrea
         variadic,
         output,
     } = &func.sig;
+
+    if unsafety.is_some() {
+        panic!("safe_arch_entrypoint applied to already-unsafe function");
+    }
+    if constness.is_some() {
+        panic!("safe_arch_entrypoint cannot be applied to const functions");
+    }
+    if asyncness.is_some() {
+        panic!("safe_arch_entrypoint cannot be applied to async functions");
+    }
+    if variadic.is_some() {
+        panic!("safe_arch_entrypoint cannot be applied to variadic functions");
+    }
+
     let generics_names = generics
         .params
         .iter()
@@ -79,34 +93,37 @@ pub fn safe_arch_entrypoint(args: TokenStream, input: TokenStream) -> TokenStrea
     };
     let (impl_generics, _, where_clause) = generics.split_for_impl();
 
-    if unsafety.is_some() {
-        panic!("safe_arch_entrypoint applied to already-unsafe function");
+    let mut outer_inputs = Vec::with_capacity(inputs.len());
+    let mut arg_names = Vec::with_capacity(inputs.len());
+    for (idx, input) in inputs.iter().enumerate() {
+        match input {
+            FnArg::Typed(pat_type) => {
+                let ident = syn::Ident::new(
+                    &format!("__safe_arch_arg_{idx}"),
+                    proc_macro2::Span::mixed_site(),
+                );
+                let arg_attrs = &pat_type.attrs;
+                let ty = &pat_type.ty;
+                outer_inputs.push(quote! { #(#arg_attrs)* #ident: #ty });
+                arg_names.push(quote! { #ident });
+            }
+            FnArg::Receiver(_) => {
+                panic!("safe_arch_entrypoint cannot be applied to methods with a self receiver");
+            }
+        }
     }
 
-    let arg_names = inputs
-        .iter()
-        .map(|x| match x {
-            FnArg::Typed(pat) => {
-                let pat = &pat.pat;
-                quote! { #pat }
-            }
-            FnArg::Receiver(r) => {
-                quote! { #r }
-            }
-        })
-        .collect::<Vec<_>>();
-
     quote! {
-        #(#attrs)* #vis #constness #asyncness #abi
-        #fn_token #ident #impl_generics (#inputs #variadic) #output #where_clause {
+        #(#attrs)* #vis #abi
+        #fn_token #ident #impl_generics (#(#outer_inputs),*) #output #where_clause {
             #[target_feature(enable = #tf)]
-            fn inner_fn #impl_generics (#inputs #variadic) #output #where_clause {
+            fn __safe_arch_inner_fn #impl_generics (#inputs) #output #where_clause {
                 #block
             }
             if #(#f_checks &&)* true {
                 // SAFETY: target features are checked by the if condition.
                 unsafe {
-                    inner_fn #inner_generics (#(#arg_names,)*)
+                    __safe_arch_inner_fn #inner_generics (#(#arg_names,)*)
                 }
             } else {
                 panic!("Your CPU does not support some required target features");
