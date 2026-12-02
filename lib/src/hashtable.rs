@@ -474,7 +474,7 @@ impl<
                     skip = last_len - 2;
                     has_lazy = false;
                     val
-                } else if gain > MIN_GAIN_FOR_GREEDY {
+                } else if gain > MIN_GAIN_FOR_GREEDY && len >= 4 {
                     let val = ((last_lit, has_lazy), (len, dist, true));
                     skip = len - 1;
                     has_lazy = false;
