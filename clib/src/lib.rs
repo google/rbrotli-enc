@@ -124,6 +124,9 @@ pub unsafe extern "C" fn RBrotliEncMaxRequiredSize(
 /// freed yet; the encoder must not be used afterwards.
 #[no_mangle]
 pub unsafe extern "C" fn RBrotliEncFreeEncoder(encoder: *mut RBrotliEncoder) {
+    if encoder.is_null() {
+        return;
+    }
     // SAFETY: caller guarantees the pointer to be returned by RBrotliEncMakeEncoder, which uses
     // Box::into_raw, and `RBrotliEncFreeEncoder` not to have been called yet.
     drop(unsafe { Box::from_raw(encoder) });
@@ -139,6 +142,12 @@ pub extern "C" fn RBrotliEncIsSupported() -> bool {
 mod tests {
     use super::*;
     use std::ptr::{self, NonNull};
+
+    #[test]
+    fn test_free_null_encoder() {
+        // SAFETY: `RBrotliEncFreeEncoder` handles null pointers as a no-op.
+        unsafe { RBrotliEncFreeEncoder(ptr::null_mut()) };
+    }
 
     #[test]
     fn test_compress_invalid_args_before_deref() {
