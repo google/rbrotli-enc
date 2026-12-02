@@ -573,7 +573,7 @@ impl<
         // huge overestimate in practice). 1024 bytes are sufficient to cover the headers of a
         // one-metablock file, and files with more metablocks are large enough that the
         // headers of other metablocks certainly fit in [1<<22]*0.625 bytes.
-        input_len * 7 + 1024 + 8
+        input_len.saturating_mul(7).saturating_add(1024 + 8)
     }
 
     fn compress<'a>(
@@ -689,5 +689,18 @@ impl Encoder {
     }
     pub fn is_supported() -> bool {
         is_cpu_supported()
+    }
+}
+
+#[cfg(not(miri))]
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_max_required_size_saturates() {
+        let enc = Encoder::new(0);
+        assert_eq!(enc.max_required_size(usize::MAX), usize::MAX);
+        assert_eq!(enc.max_required_size(usize::MAX / 7), usize::MAX);
     }
 }
