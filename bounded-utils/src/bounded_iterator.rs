@@ -63,6 +63,11 @@ impl<T: BoundedIterable> Iterator for BoundedIterator<T> {
             None
         }
     }
+
+    #[inline(always)]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining_steps, Some(self.remaining_steps))
+    }
 }
 
 impl<T: BoundedIterable> ExactSizeIterator for BoundedIterator<T> {
@@ -145,3 +150,18 @@ impl_bounded_iterable!(A);
 impl_bounded_iterable!(A B);
 impl_bounded_iterable!(A B C);
 impl_bounded_iterable!(A B C D);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_size_hint_matches_len() {
+        let mut it = BoundedUsize::<10>::iter(1, 3, 2);
+        for expected_rem in (1..=3).rev() {
+            assert_eq!(it.size_hint(), (expected_rem, Some(expected_rem)));
+            assert!(it.next().is_some());
+        }
+        assert_eq!(it.size_hint(), (0, Some(0)));
+    }
+}
