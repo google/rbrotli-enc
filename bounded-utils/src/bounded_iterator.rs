@@ -95,13 +95,18 @@ macro_rules! impl_bounded_iterable {
                 type Step = ($(replace!($bound, usize)),*);
                 #[inline(always)]
                 fn iter(($([< start_ $bound:lower >]),*): Self::State, n: usize, ($([< step_ $bound:lower >]),*): Self::Step) -> BoundedIterator<Self> {
-                    $(
-                        assert!(
-                            [< start_ $bound:lower >].checked_add(
-                                n.checked_mul([< step_ $bound:lower >]).unwrap()
-                            ).unwrap() <= [< BOUND_ $bound >].checked_add([< step_ $bound:lower >]).unwrap()
-                        );
-                    )*
+                    if let Some(last_step) = n.checked_sub(1) {
+                        $(
+                            assert!(
+                                [< start_ $bound:lower >]
+                                    .checked_add(
+                                        last_step.checked_mul([< step_ $bound:lower >]).unwrap(),
+                                    )
+                                    .unwrap()
+                                    <= [< BOUND_ $bound >]
+                            );
+                        )*
+                    }
                     BoundedIterator {
                         state: ($([< start_ $bound:lower >]),*),
                         step: ($([< step_ $bound:lower >]),*),
@@ -111,15 +116,23 @@ macro_rules! impl_bounded_iterable {
 
                 #[inline(always)]
                 fn riter(($([< start_ $bound:lower >]),*): Self::State, n: usize, ($([< step_ $bound:lower >]),*): Self::Step) -> BoundedIterator<Self> {
-                    $(
-                        assert!(
-                            [< start_ $bound:lower >].checked_add(
-                                n.checked_mul([< step_ $bound:lower >]).unwrap()
-                            ).unwrap() <= [< BOUND_ $bound >].checked_add([< step_ $bound:lower >]).unwrap()
-                        );
-                    )*
+                    let state = if let Some(last_step) = n.checked_sub(1) {
+                        ($(
+                            {
+                                let end = [< start_ $bound:lower >]
+                                    .checked_add(
+                                        last_step.checked_mul([< step_ $bound:lower >]).unwrap(),
+                                    )
+                                    .unwrap();
+                                assert!(end <= [< BOUND_ $bound >]);
+                                end
+                            }
+                        ),*)
+                    } else {
+                        ($([< start_ $bound:lower >]),*)
+                    };
                     BoundedIterator {
-                        state: ($([< start_ $bound:lower >] + n.saturating_sub(1) * [< step_ $bound:lower >]),*),
+                        state,
                         step: ($(0usize.wrapping_sub([< step_ $bound:lower >])),*),
                         remaining_steps: n,
                     }
@@ -163,5 +176,32 @@ mod tests {
             assert!(it.next().is_some());
         }
         assert_eq!(it.size_hint(), (0, Some(0)));
+    }
+
+    #[test]
+    fn test_iter_and_riter_overflow_edge_cases() {
+        // n == 0 should succeed even when start > BOUND or step == usize::MAX.
+        assert_eq!(BoundedUsize::<5>::iter(100, 0, usize::MAX).next(), None);
+        assert_eq!(BoundedUsize::<5>::riter(100, 0, usize::MAX).next(), None);
+
+        // n == 1 with BOUND == usize::MAX and step == usize::MAX.
+        let it1: Vec<_> = BoundedUsize::<{ usize::MAX }>::iter(usize::MAX, 1, usize::MAX)
+            .map(|x| x.get())
+            .collect();
+        assert_eq!(it1, vec![usize::MAX]);
+        let rit1: Vec<_> = BoundedUsize::<{ usize::MAX }>::riter(usize::MAX, 1, usize::MAX)
+            .map(|x| x.get())
+            .collect();
+        assert_eq!(rit1, vec![usize::MAX]);
+
+        // BOUND == usize::MAX with n == 2 and step == usize::MAX.
+        let it2: Vec<_> = BoundedUsize::<{ usize::MAX }>::iter(0, 2, usize::MAX)
+            .map(|x| x.get())
+            .collect();
+        assert_eq!(it2, vec![0, usize::MAX]);
+        let rit2: Vec<_> = BoundedUsize::<{ usize::MAX }>::riter(0, 2, usize::MAX)
+            .map(|x| x.get())
+            .collect();
+        assert_eq!(rit2, vec![usize::MAX, 0]);
     }
 }
