@@ -25,16 +25,22 @@ pub fn safe_arch_entrypoint(args: TokenStream, input: TokenStream) -> TokenStrea
             .parse(args)
             .unwrap();
 
-    let tf = target_features
-        .iter()
-        .map(|x| x.value())
-        .collect::<Vec<_>>()
-        .join(",");
+    if target_features.is_empty() {
+        panic!("safe_arch_entrypoint requires at least one target feature");
+    }
+
+    let feature_names = target_features.iter().map(|x| x.value()).collect::<Vec<_>>();
+    for feat in &feature_names {
+        if feat.is_empty() || feat.contains(',') {
+            panic!("invalid target feature: {:?}", feat);
+        }
+    }
+    let tf = feature_names.join(",");
 
     let f_checks = target_features
         .iter()
         .map(|x| {
-            quote! { is_x86_feature_detected!(#x) }
+            quote! { ::std::arch::is_x86_feature_detected!(#x) }
         })
         .collect::<Vec<_>>();
 
