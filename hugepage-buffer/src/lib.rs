@@ -19,14 +19,22 @@
 
 use std::{
     alloc::Layout,
+    marker::PhantomData,
     ops::{Deref, DerefMut},
-    ptr::null_mut,
+    ptr::{null_mut, NonNull},
 };
 
 pub struct BoxedHugePageArray<T: Copy + 'static, const LEN: usize> {
-    // `data` is guaranteed to live from when `new()` is called to when the BoxedHugePageArray is dropped.
-    data: &'static mut [T; LEN],
+    // `data` is non-null, properly aligned, initialized, and exclusively owned until
+    // `BoxedHugePageArray` is dropped.
+    data: NonNull<[T; LEN]>,
+    _marker: PhantomData<[T; LEN]>,
 }
+
+// SAFETY: `BoxedHugePageArray` exclusively owns its `[T; LEN]` allocation, matching `Box<[T; LEN]>`.
+unsafe impl<T: Copy + 'static + Send, const LEN: usize> Send for BoxedHugePageArray<T, LEN> {}
+// SAFETY: `BoxedHugePageArray` exclusively owns its `[T; LEN]` allocation, matching `Box<[T; LEN]>`.
+unsafe impl<T: Copy + 'static + Sync, const LEN: usize> Sync for BoxedHugePageArray<T, LEN> {}
 
 /// Allocates memory with the given layout, returning a pointer to an allocation with correct size
 /// and alignment. Aborts if the allocation does not succeed.
@@ -123,10 +131,10 @@ impl<T: Copy, const LEN: usize> BoxedHugePageArray<T, LEN> {
             unsafe { mem.add(i).write(t) };
         }
         BoxedHugePageArray {
-            // SAFETY: `mem` was allocated with the correct layout. `T` is guaranteed to live for
-            // 'static. The allocation is guaranteed to live until `drop` is called, after which
-            // the slice will not be accessible anymore.
-            data: unsafe { (mem as *mut [T; LEN]).as_mut().unwrap_unchecked() },
+            // SAFETY: `allocate` returns a non-null, properly aligned pointer to `LEN`
+            // initialized `T`s that remains valid until `drop` deallocates it.
+            data: unsafe { NonNull::new_unchecked(mem as *mut [T; LEN]) },
+            _marker: PhantomData,
         }
     }
 }
@@ -142,10 +150,10 @@ impl<T: zerocopy::FromZeroes + Copy, const LEN: usize> BoxedHugePageArray<T, LEN
         // and LEN is not 0.
         let mem = unsafe { allocate::<T>(layout, true) };
         BoxedHugePageArray {
-            // SAFETY: `mem` was allocated with the correct layout. `T` is guaranteed to live for
-            // 'static. The allocation is guaranteed to live until `drop` is called, after which
-            // the slice will not be accessible anymore.
-            data: unsafe { (mem as *mut [T; LEN]).as_mut().unwrap_unchecked() },
+            // SAFETY: `allocate` returns a non-null, properly aligned, zero-initialized pointer to
+            // `LEN` `T`s (which are `FromZeroes`) that remains valid until `drop` deallocates it.
+            data: unsafe { NonNull::new_unchecked(mem as *mut [T; LEN]) },
+            _marker: PhantomData,
         }
     }
 }
@@ -156,19 +164,46 @@ impl<T: Copy, const LEN: usize> Drop for BoxedHugePageArray<T, LEN> {
         // SAFETY: `layout` is created in the same way as in `new`, and `self.data` was obtained by
         // `allocate` with the same `layout` as an argument. `drop` can only be called once and is
         // the only safe method that can deallocate the memory.
-        unsafe { deallocate(self.data, layout) }
+        unsafe { deallocate(self.data.as_ptr(), layout) }
     }
 }
 
 impl<T: Copy, const LEN: usize> Deref for BoxedHugePageArray<T, LEN> {
     type Target = [T; LEN];
     fn deref(&self) -> &Self::Target {
-        self.data
+        // SAFETY: `self.data` points to an initialized `[T; LEN]` exclusively owned by `self`,
+        // and the returned reference is tied to `&self`.
+        unsafe { self.data.as_ref() }
     }
 }
 
 impl<T: Copy, const LEN: usize> DerefMut for BoxedHugePageArray<T, LEN> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.data
+        // SAFETY: `self.data` points to an initialized `[T; LEN]` exclusively owned by `self`,
+        // and the returned reference is tied to `&mut self`.
+        unsafe { self.data.as_mut() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    fn consume<T: Copy + 'static, const N: usize>(arr: BoxedHugePageArray<T, N>) -> T {
+        arr[0]
+    }
+
+    #[test]
+    fn test_move_and_drop() {
+        assert_send_sync::<BoxedHugePageArray<u32, 64>>();
+        let mut arr = BoxedHugePageArray::<u32, 64>::new(42);
+        arr[0] = 99;
+        assert_eq!(consume(arr), 99);
+
+        let mut zeroed = BoxedHugePageArray::<u64, 64>::new_zeroed();
+        zeroed[0] = 7;
+        assert_eq!(consume(zeroed), 7);
     }
 }
