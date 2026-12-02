@@ -370,9 +370,17 @@ impl<
     }
 
     pub fn shift_back(&mut self, amount: u32) {
+        assert!(amount <= i32::MAX as u32);
         for entry in self.table.iter_mut() {
             for i in 0..ENTRY_SIZE {
-                entry.pos[i] = entry.pos[i].saturating_sub(amount);
+                // Positions initialized via `(pos as u32).wrapping_sub(WSIZE as u32)` when
+                // `pos < WSIZE` wrap near `u32::MAX` (negative as `i32`). Treat those and any
+                // position older than `amount` as expired by clamping to 0.
+                entry.pos[i] = if (entry.pos[i] as i32) < (amount as i32) {
+                    0
+                } else {
+                    entry.pos[i] - amount
+                };
             }
         }
     }
@@ -769,5 +777,36 @@ mod test {
                 assert_eq!(_mm256_extract_epi32::<0>(vgain), gain);
             }
         }
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn test_shift_back_clamps_wrapped_sentinels() {
+        let mut ht = super::HashTable::<8, 7, 0>::new();
+        let amount = 1u32 << 28;
+        ht.table[0].pos = [
+            0u32.wrapping_sub(WSIZE as u32),
+            100u32.wrapping_sub(WSIZE as u32),
+            0,
+            amount - 1,
+            amount,
+            amount + 12345,
+            (1 << 29) - 1,
+            u32::MAX,
+        ];
+        ht.shift_back(amount);
+        assert_eq!(
+            ht.table[0].pos,
+            [
+                0,
+                0,
+                0,
+                0,
+                0,
+                12345,
+                (1 << 29) - 1 - amount,
+                0,
+            ]
+        );
     }
 }
