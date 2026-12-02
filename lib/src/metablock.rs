@@ -84,7 +84,7 @@ const SYM_CACHE: usize = 16625;
 impl<'a> BlockTypeInfo<'a> {
     const fn low_sym_table() -> [u8; SYM_CACHE] {
         let mut low_sym_table = [0u8; SYM_CACHE];
-        let mut pos = 0;
+        let mut pos = 1;
         let mut i = 0;
         while i < 25 {
             let mut j = 0;
@@ -101,7 +101,7 @@ impl<'a> BlockTypeInfo<'a> {
     const LOW_SYM_TABLE: [u8; SYM_CACHE] = Self::low_sym_table();
 
     pub fn encode_block_count(&self, count: usize) -> (usize, u64) {
-        debug_assert!(count <= 16793840);
+        debug_assert!((1..=16793840).contains(&count));
         let sym = if count < SYM_CACHE {
             Self::LOW_SYM_TABLE[count]
         } else {
@@ -225,6 +225,38 @@ impl<'a> Header<'a> {
         }
         for code in self.distance_codes.iter() {
             code.write(bw);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::huffman::HuffmanCodeEntry;
+
+    #[test]
+    fn test_encode_block_count_range() {
+        let mut counts = [0u32; 26];
+        counts[0] = 100;
+        let mut hbuf = [HuffmanCodeEntry::default(); 52];
+        let (_, code) = HuffmanCode::from_counts(&counts, 15, &mut hbuf);
+        let bti = BlockTypeInfo {
+            num: 2,
+            block_count_code: code,
+            ..Default::default()
+        };
+
+        for count in 1..=16630usize {
+            let sym = if count < SYM_CACHE {
+                BlockTypeInfo::LOW_SYM_TABLE[count] as usize
+            } else {
+                25
+            };
+            let (nbits, bits) = bti.encode_block_count(count);
+            let eb_len = SYM_EB_COUNT[sym] as usize;
+            assert_eq!(nbits, eb_len);
+            assert!(bits < (1u64 << eb_len));
+            assert_eq!(SYM_OFFSET[sym] + bits, count as u64);
         }
     }
 }
