@@ -14,8 +14,15 @@
 
 use crate::BoundedUsize;
 
-/// A slice guaranteed to have a length of at least `LOWER_BOUND`.
-// Invariant: self.0.len() >= LOWER_BOUND.
+/// A slice of non-zero-sized elements guaranteed to have a length of at least `LOWER_BOUND`.
+///
+/// Zero-sized element types are rejected at compile time:
+/// ```compile_fail
+/// use bounded_utils::BoundedSlice;
+/// let zst_slice: &[()] = &[(); usize::MAX];
+/// let _ = BoundedSlice::<(), 10>::new_at_offset(zst_slice, usize::MAX);
+/// ```
+// Invariant: size_of::<T>() > 0 && self.0.len() >= LOWER_BOUND.
 #[repr(transparent)]
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub struct BoundedSlice<T, const LOWER_BOUND: usize>([T]);
@@ -26,6 +33,8 @@ impl<T, const LOWER_BOUND: usize> BoundedSlice<T, LOWER_BOUND> {
     /// # Safety
     /// Caller must guarantee slice.len() >= LOWER_BOUND.
     pub unsafe fn from_slice_unchecked(slice: &[T]) -> &BoundedSlice<T, LOWER_BOUND> {
+        const { assert!(std::mem::size_of::<T>() > 0) };
+        debug_assert!(slice.len() >= LOWER_BOUND);
         let ptr_to_self = slice as *const [T] as *const Self;
         // SAFETY: `Self` is a repr(transparent) wrapper around `[T]`, so it has the same memory
         // layout. Dereferencing the pointer is then valid, and the lifetimes in the function
@@ -38,6 +47,8 @@ impl<T, const LOWER_BOUND: usize> BoundedSlice<T, LOWER_BOUND> {
     /// # Safety
     /// Caller must guarantee slice.len() >= LOWER_BOUND.
     pub unsafe fn from_slice_unchecked_mut(slice: &mut [T]) -> &mut BoundedSlice<T, LOWER_BOUND> {
+        const { assert!(std::mem::size_of::<T>() > 0) };
+        debug_assert!(slice.len() >= LOWER_BOUND);
         let ptr_to_self = slice as *mut [T] as *mut Self;
         // SAFETY: `Self` is a repr(transparent) wrapper around `[T]`, so it has the same memory
         // layout. Dereferencing the pointer is then valid, and the lifetimes in the function
@@ -83,9 +94,13 @@ impl<T, const LOWER_BOUND: usize> BoundedSlice<T, LOWER_BOUND> {
 
     #[inline(always)]
     pub fn new_at_offset(slice: &[T], offset: usize) -> Option<&BoundedSlice<T, LOWER_BOUND>> {
+        const { assert!(std::mem::size_of::<T>() > 0) };
         if slice.len() >= LOWER_BOUND.saturating_add(offset) {
-            // SAFETY: same layout and interpretation of metadata.
-            Some(unsafe { &*(slice.split_at_unchecked(offset).1 as *const [T] as *const Self) })
+            // SAFETY: `size_of::<T>() > 0` implies `slice.len() <= isize::MAX < usize::MAX`, so
+            // if `LOWER_BOUND.saturating_add(offset)` saturates to `usize::MAX`, the condition is
+            // false. Otherwise `slice.len() >= LOWER_BOUND + offset`, so `offset <= slice.len()`
+            // and `slice.len() - offset >= LOWER_BOUND`.
+            Some(unsafe { Self::from_slice_unchecked(slice.split_at_unchecked(offset).1) })
         } else {
             None
         }
@@ -125,7 +140,7 @@ impl<T, const LOWER_BOUND: usize> BoundedSlice<T, LOWER_BOUND> {
         index: BoundedUsize<INDEX_BOUND>,
     ) -> &mut T {
         const { assert!(LOWER_BOUND > INDEX_BOUND) };
-        // SAFETY: index.0 < INDEX_BOUND <= LOWER_BOUND <= self.0.len().
+        // SAFETY: index.0 <= INDEX_BOUND < LOWER_BOUND <= self.0.len().
         unsafe { self.0.get_unchecked_mut(index.get()) }
     }
 
