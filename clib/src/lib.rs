@@ -90,7 +90,9 @@ pub unsafe extern "C" fn RBrotliEncCompress(
     };
     // SAFETY: caller guarantees that `out_data` and `out_len` are dereferenceable.
     unsafe {
-        out_data.write(out.as_ptr() as *mut MaybeUninit<u8>);
+        if out_ptr.is_null() {
+            out_data.write(out.as_ptr() as *mut MaybeUninit<u8>);
+        }
         out_len.write(out.len());
     }
     true
