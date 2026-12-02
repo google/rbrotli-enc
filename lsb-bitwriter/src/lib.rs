@@ -130,6 +130,7 @@ impl<'a> BitWriter<'a> {
             .saturating_sub(self.bytes_written)
             .saturating_sub(8) as u64)
             .saturating_mul(8)
+            .saturating_sub(self.bits_in_buffer as u64)
     }
 
     /// Calls `f` for each element of `iter`. `f` returns a pair of array of `ELEMENTS` elements,
@@ -381,5 +382,16 @@ mod tests {
             unsafe { bw.write_unchecked_upto63(count, val) };
             assert_eq!(bw.finalize(), expected, "mismatch for count={count}");
         }
+    }
+
+    #[test]
+    fn test_remaining_bits() {
+        let mut buf = [0u8; 16];
+        let mut bw = BitWriter::new(&mut buf);
+        assert_eq!(bw.remaining_bits(), 64);
+        bw.write(5, 0b10101);
+        assert_eq!(bw.remaining_bits(), 59);
+        bw.write(4, 0b1100);
+        assert_eq!(bw.remaining_bits(), 55);
     }
 }
