@@ -36,8 +36,8 @@ unsafe impl<T: Copy + 'static + Send, const LEN: usize> Send for BoxedHugePageAr
 // SAFETY: `BoxedHugePageArray` exclusively owns its `[T; LEN]` allocation, matching `Box<[T; LEN]>`.
 unsafe impl<T: Copy + 'static + Sync, const LEN: usize> Sync for BoxedHugePageArray<T, LEN> {}
 
-/// Allocates memory with the given layout, returning a pointer to an allocation with correct size
-/// and alignment. Aborts if the allocation does not succeed.
+/// Allocates memory with the given layout, returning a non-null pointer to an allocation with
+/// correct size and alignment. Aborts or panics if the allocation does not succeed.
 ///
 /// Safety:
 /// - T must not be a ZST
@@ -53,10 +53,10 @@ unsafe fn allocate<T>(layout: Layout, zeroed: bool) -> *mut T {
         };
         // SAFETY: `sysconf` is always safe.
         let page_size = unsafe { sysconf(_SC_PAGE_SIZE) };
-        assert!(page_size >= 0);
+        assert!(page_size > 0);
         let page_size = page_size as u64;
         const _: () = assert!(std::mem::size_of::<u64>() >= std::mem::size_of::<usize>());
-        assert_eq!(page_size as u64 % layout.align() as u64, 0);
+        assert_eq!(page_size % layout.align() as u64, 0);
         // SAFETY: creating anonymous mappings is always safe.
         let mem = unsafe {
             libc::mmap(
@@ -69,11 +69,17 @@ unsafe fn allocate<T>(layout: Layout, zeroed: bool) -> *mut T {
             )
         };
         assert_ne!(mem, MAP_FAILED);
+        if mem.is_null() {
+            // SAFETY: `mem` came from `mmap` above with `layout.size()`.
+            unsafe { libc::munmap(mem, layout.size()) };
+            panic!("mmap returned a null pointer");
+        }
         // SAFETY: `madvise(MADV_HUGEPAGE)` is always safe.
         unsafe { libc::madvise(mem, layout.size(), MADV_HUGEPAGE) };
         // Safety note: mmap guarantees that the returned pointer is aligned to a page size and points
         // to an allocated region at least as long as its `len` argument. We check that the
-        // required alignment is compatible with the page size before calling mmap.
+        // required alignment is compatible with the page size before calling mmap, and that `mem`
+        // is non-null.
         mem as *mut T
     }
     #[cfg(any(not(target_os = "linux"), miri))]
