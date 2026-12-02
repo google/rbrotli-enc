@@ -107,10 +107,19 @@ macro_rules! make_bounded_type {
                 $BoundedType(self.0)
             }
 
+            /// Adds `ADD` to `self`, widening the upper bound to `NEW_BOUND`.
+            ///
+            /// ```compile_fail
+            /// use bounded_utils::BoundedU8;
+            /// let _ = BoundedU8::<200>::MAX.add::<300, 100>();
+            /// ```
             pub const fn add<const NEW_BOUND: usize, const ADD: usize>(
                 &self,
             ) -> $BoundedType<NEW_BOUND> {
-                const { assert!(NEW_BOUND as u128 >= MAX as u128 + ADD as u128) };
+                const {
+                    assert!(MAX as u128 + ADD as u128 <= $ty::MAX as u128);
+                    assert!(NEW_BOUND as u128 >= MAX as u128 + ADD as u128);
+                }
                 $BoundedType(self.0 + ADD as $ty)
             }
 
