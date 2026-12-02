@@ -429,7 +429,7 @@ impl MetablockData {
             lit_hist.data[0] += 1;
         }
 
-        assert!(self.total_icd <= ICD_BUF_SIZE as u32 + 16);
+        assert!(self.total_icd as usize <= ICD_BUF_SIZE - 17);
 
         self.compute_symbols_and_icd_histograms(iac_hist, dist_hist);
 
