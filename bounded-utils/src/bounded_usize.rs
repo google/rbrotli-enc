@@ -162,7 +162,7 @@ macro_rules! make_bounded_type {
         #[macro_export]
         macro_rules! $array_macro {
             ($d($i:expr),* $d(,)?) => {
-                [$d(bounded_utils::$BoundedType::constant::<{$i}>()),*]
+                [$d($crate::$BoundedType::constant::<{$i}>()),*]
             };
         }
     };
@@ -214,5 +214,11 @@ mod tests {
         let umax_m1 = BoundedUsize::<{ usize::MAX - 1 }>::MAX;
         assert_eq!(umax_m1.mod_add(1).get(), 0);
         assert_eq!(umax_m1.mod_add(usize::MAX).get(), usize::MAX - 1);
+    }
+
+    #[test]
+    fn test_array_macro_hygiene() {
+        let arr: [BoundedU8<10>; 2] = bounded_u8_array!(1, 10);
+        assert_eq!(arr.map(|x| x.get()), [1, 10]);
     }
 }
