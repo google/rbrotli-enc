@@ -60,9 +60,9 @@ impl<'a> BitWriter<'a> {
     pub fn write(&mut self, count: usize, bits: u64) {
         debug_assert!(count <= 56);
         debug_assert!(bits & !((1u64 << count) - 1) == 0);
-        self.bit_buffer |= bits << self.bits_in_buffer;
-        self.bits_in_buffer = (self.bits_in_buffer + count) & 0x3F;
-        let le_bit_buffer = &self.bit_buffer.to_le_bytes();
+        let new_bit_buffer = self.bit_buffer | (bits << self.bits_in_buffer);
+        let new_bits_in_buffer = (self.bits_in_buffer + count) & 0x3F;
+        let le_bit_buffer = &new_bit_buffer.to_le_bytes();
         // SAFETY: MaybeUninit<u8> and of u8 have the same size, layout and ABI. Moreover, all
         // valid u8 bit patterns are also valid MaybeUninit<u8> bit patterns.
         self.buf[self.bytes_written..self.bytes_written + 8].copy_from_slice(unsafe {
@@ -71,10 +71,10 @@ impl<'a> BitWriter<'a> {
                 le_bit_buffer.len(),
             )
         });
-        let bytes_in_buffer = self.bits_in_buffer / 8;
-        self.bits_in_buffer -= bytes_in_buffer * 8;
-        self.bit_buffer >>= bytes_in_buffer * 8;
-        // bytes_written incrememts by at most 8.
+        let bytes_in_buffer = new_bits_in_buffer / 8;
+        self.bits_in_buffer = new_bits_in_buffer - bytes_in_buffer * 8;
+        self.bit_buffer = new_bit_buffer >> (bytes_in_buffer * 8);
+        // bytes_written increments by at most 8.
         self.bytes_written += bytes_in_buffer;
     }
 
