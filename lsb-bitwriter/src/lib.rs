@@ -202,8 +202,10 @@ impl<'a> BitWriter<'a> {
     /// the bytes written so far.
     pub fn finalize(mut self) -> &'a [u8] {
         self.zero_pad_to_byte();
-        // SAFETY: the first `self.bytes_written` bytes of data are always initialized.
-        unsafe { std::mem::transmute(&self.buf[..self.bytes_written]) }
+        let (written, _) = self.buf.split_at_mut(self.bytes_written);
+        // SAFETY: the first `self.bytes_written` bytes of `self.buf` are always initialized,
+        // and `MaybeUninit<u8>` has the same layout and ABI as `u8`.
+        unsafe { slice::from_raw_parts(written.as_ptr().cast::<u8>(), written.len()) }
     }
 }
 
