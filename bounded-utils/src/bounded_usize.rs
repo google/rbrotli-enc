@@ -124,7 +124,22 @@ macro_rules! make_bounded_type {
             }
 
             pub const fn mod_add(&self, val: $ty) -> $BoundedType<MAX> {
-                $BoundedType(((self.0 as usize + val as usize) % (MAX + 1)) as $ty)
+                const { assert!(MAX <= $ty::MAX as usize) };
+                if MAX == usize::MAX {
+                    $BoundedType(self.0.wrapping_add(val))
+                } else if (MAX as u128 + $ty::MAX as u128) <= usize::MAX as u128 {
+                    $BoundedType(((self.0 as usize + val as usize) % MAX.saturating_add(1)) as $ty)
+                } else {
+                    let m = MAX.saturating_add(1);
+                    let v = (val as usize) % m;
+                    let rem = m - self.0 as usize;
+                    let res = if v >= rem {
+                        v - rem
+                    } else {
+                        self.0 as usize + v
+                    };
+                    $BoundedType(res as $ty)
+                }
             }
         }
 
@@ -188,5 +203,16 @@ mod tests {
     #[test]
     fn test_sub_allows_wider_bound() {
         assert_eq!(BoundedUsize::<10>::MAX.sub::<10, 1>().unwrap().get(), 9);
+    }
+
+    #[test]
+    fn test_mod_add_overflow() {
+        let umax = BoundedUsize::<{ usize::MAX }>::MAX;
+        assert_eq!(umax.mod_add(1).get(), 0);
+        assert_eq!(umax.mod_add(usize::MAX).get(), usize::MAX - 1);
+
+        let umax_m1 = BoundedUsize::<{ usize::MAX - 1 }>::MAX;
+        assert_eq!(umax_m1.mod_add(1).get(), 0);
+        assert_eq!(umax_m1.mod_add(usize::MAX).get(), usize::MAX - 1);
     }
 }
