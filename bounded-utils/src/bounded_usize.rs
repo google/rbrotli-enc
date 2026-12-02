@@ -27,7 +27,16 @@ macro_rules! make_bounded_type {
         pub struct $BoundedType<const MAX: usize>($ty);
 
         impl<const MAX: usize> $BoundedType<MAX> {
-            pub const MAX: Self = $BoundedType(MAX as $ty);
+            /// Maximum valid value for this bounded type.
+            ///
+            /// ```compile_fail
+            /// use bounded_utils::BoundedU8;
+            /// let _ = BoundedU8::<256>::MAX;
+            /// ```
+            pub const MAX: Self = {
+                assert!(MAX <= $ty::MAX as usize);
+                $BoundedType(MAX as $ty)
+            };
 
             /// Constructs a new $BoundedType without checking that the bound
             /// is indeed satisfied.
