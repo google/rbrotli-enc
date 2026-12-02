@@ -190,6 +190,9 @@ impl<'a> BitWriter<'a> {
 
     /// Fills the last partially-written byte with 0 bits.
     pub fn zero_pad_to_byte(&mut self) {
+        if self.bits_in_buffer >= 8 {
+            self.write(0, 0);
+        }
         if self.bits_in_buffer != 0 {
             self.write(8 - self.bits_in_buffer, 0);
         }
@@ -362,5 +365,19 @@ mod tests {
         let mut bw = BitWriter::new(&mut buf);
         let items: &[([u64; 1], [u64; 1])] = &[([1], [1])];
         bw.write_foreach(SliceIter(items.iter()), |&x| x);
+    }
+
+    #[test]
+    fn test_zero_pad_after_write_unchecked_upto63() {
+        let mut expected_buf = [0u8; 16];
+        for count in 1..=63usize {
+            let val = 0xdead_beef_cafe_babe & ((1u64 << count) - 1);
+            let expected = oracle_encode(&[(count, val)], &mut expected_buf);
+            let mut buf = [MaybeUninit::<u8>::uninit(); 16];
+            let mut bw = BitWriter::new_uninit(&mut buf);
+            // SAFETY: `buf` has 16 >= 8 bytes available and `count <= 63`.
+            unsafe { bw.write_unchecked_upto63(count, val) };
+            assert_eq!(bw.finalize(), expected, "mismatch for count={count}");
+        }
     }
 }
