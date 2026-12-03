@@ -90,10 +90,10 @@ impl<'a> BitWriter<'a> {
     /// guarantees of this method are respected.
     ///
     /// # Safety
-    /// At least 8 bytes must be available in the buffer of this BitWriter. Must ensure that
-    /// bits_in_buffer < 64 after calling this method before calling any other methods on
-    /// this BitWriter.
-    /// This is automatic if `count` is at most 63.
+    /// At least 8 bytes must be available in the buffer of this BitWriter (`self.bytes_written + 8
+    /// <= self.buf.len()`). Before calling any method other than `write_unchecked_upto63` on this
+    /// BitWriter, the caller must ensure that `self.bits_in_buffer < 64` (which is automatic if
+    /// `self.bits_in_buffer < 64` on entry and `count <= 63`).
     #[inline]
     pub unsafe fn write_unchecked_upto63(&mut self, count: usize, bits: u64) {
         debug_assert!(self.bits_in_buffer < 64);
@@ -178,8 +178,15 @@ impl<'a> BitWriter<'a> {
         for t in iter {
             let (count, bits) = f(t);
             for (c, b) in count.into_iter().zip(bits.into_iter()) {
-                // SAFETY: Bounds are checked in the above assert. Internal invariants are
-                // checked/restored at the end of the loop by the drop guard.
+                // SAFETY: `ITER: GuaranteedSizeIterator` guarantees the outer loop yields exactly
+                // `iter.len()` items, so `write_unchecked_upto63` is called `iter.len() * ELEMENTS`
+                // times. Each call writes 8 bytes at `bytes_written` and advances `bytes_written` by
+                // at most 8 regardless of `c` (even if `c > 63` in release builds), so the assert
+                // above (`self.buf.len() >= iter.len() * ELEMENTS * 8 + 8 + self.bytes_written`)
+                // ensures at least 8 bytes remain available for every call and for `DropGuard`.
+                // Even if `f` returns `c > 63` in release mode and leaves `bits_in_buffer >= 64`
+                // between iterations, `DropGuard` restores `bits_in_buffer < 64` on normal exit or
+                // unwind before any other `BitWriter` method can be called.
                 unsafe {
                     drop_guard
                         .0
