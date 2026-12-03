@@ -37,12 +37,14 @@ unsafe impl<T: Copy + 'static + Send, const LEN: usize> Send for BoxedHugePageAr
 unsafe impl<T: Copy + 'static + Sync, const LEN: usize> Sync for BoxedHugePageArray<T, LEN> {}
 
 /// Allocates memory with the given layout, returning a non-null pointer to an allocation with
-/// correct size and alignment. Aborts or panics if the allocation does not succeed.
+/// correct size and alignment. When `zeroed` is `true`, all `layout.size()` bytes of the returned
+/// allocation are guaranteed to be zero-initialized. Aborts or panics if the allocation does not
+/// succeed.
 ///
-/// Safety:
-/// - T must not be a ZST
-/// - Layout must be a valid layout for an array of `T`s
-/// - Layout must have a non-zero size.
+/// # Safety
+/// - `T` must not be a ZST.
+/// - `layout` must be a valid layout for an array of `T`s.
+/// - `layout` must have a non-zero size.
 unsafe fn allocate<T>(layout: Layout, zeroed: bool) -> *mut T {
     #[cfg(all(target_os = "linux", not(miri)))]
     {
