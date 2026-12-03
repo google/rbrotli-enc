@@ -19,9 +19,8 @@ type RBrotliEncoder = rbrotli_enc_lib::Encoder;
 
 /// Creates a new encoder for a given quality.
 #[no_mangle]
-pub extern "C" fn RBrotliEncMakeEncoder(quality: u32) -> *mut RBrotliEncoder {
-    let encoder = Box::new(RBrotliEncoder::new(quality));
-    Box::into_raw(encoder)
+pub extern "C" fn RBrotliEncMakeEncoder(quality: u32) -> Box<RBrotliEncoder> {
+    Box::new(RBrotliEncoder::new(quality))
 }
 
 /// Compresses `len` bytes of data starting at `*data` using `encoder`, writing the result to
@@ -29,107 +28,89 @@ pub extern "C" fn RBrotliEncMakeEncoder(quality: u32) -> *mut RBrotliEncoder {
 /// to an internal buffer containing the encoded bytes, which will be valid at least until the
 /// next call to any `RBrotliEnc*` function on the same encoder.
 ///
-/// `*out_len` is overwritten with the total size of the encoded data.
+/// `*out_data` is always read before checking for null and must be initialized (either null or a
+/// valid pointer). `*out_len` is overwritten with the total size of the encoded data; when
+/// `*out_data` is null, `*out_len` is only written and never read (so it may point to
+/// uninitialized memory when called from C, per UCG#414).
 ///
 /// If this function returns `true`, the first `*out_len` bytes pointed at by `*out_data` will be
 /// initialized.
 ///
+/// From C/C++, non-null `encoder`, `out_data`, and `out_len` pointers must be properly aligned,
+/// valid for their respective accesses within live allocations for the duration of the call, and
+/// mutually non-aliasing (with `encoder` exclusively accessed).
+///
 /// # Safety
-/// `encoder` must be a valid Encoder created by RBrotliEncMakeEncoder that has not been freed yet,
-/// and that encoder must not be used elsewhere during the call to `RBrotliEncCompress`.
-/// The `len` bytes of memory starting at `data` must be initialized.
-/// `out_len` must not be a null pointer, and `*out_len` must be initialized.
-/// `out_data` must not be a null pointer.
-/// If `*out_data` is not a null pointer, the `*out_len` bytes of memory starting at `*out_data`
-/// must be accessible.
-
+/// - If `len > 0`, `data` must be valid for reads of `len` initialized bytes within a single live
+///   allocation, and the memory must not be mutated for the duration of the call.
+/// - `*out_data` must be initialized (either null or a valid pointer).
+/// - If `*out_data` is not a null pointer, `*out_len` must be initialized, `*out_data` must be
+///   valid for writes of at least `*out_len` bytes within a single live allocation, and that memory
+///   must be exclusively accessed during the call (no overlap with `data`, `out_data`, `out_len`,
+///   `encoder`, or concurrent accesses).
 #[no_mangle]
 pub unsafe extern "C" fn RBrotliEncCompress(
-    encoder: *mut RBrotliEncoder,
+    encoder: Option<&mut RBrotliEncoder>,
     data: *const u8,
     len: usize,
-    out_data: *mut *mut MaybeUninit<u8>,
-    out_len: *mut usize,
+    out_data: Option<&mut *mut MaybeUninit<u8>>,
+    out_len: Option<&mut usize>,
 ) -> bool {
-    if encoder.is_null() || out_data.is_null() || out_len.is_null() {
+    let (Some(encoder), Some(out_data), Some(out_len)) = (encoder, out_data, out_len) else {
         return false;
-    }
+    };
     if len > isize::MAX as usize {
         return false;
     }
-    // SAFETY: caller guarantees the pointer to be dereferenceable, that the pointer points to a
-    // valid encoder created with RBrotliEncMakeEncoder, and that the encoder will not be
-    // read or written through other pointers during the function call.
-    let encoder = unsafe { &mut *encoder };
     let data = if len == 0 {
         &[]
     } else if data.is_null() {
         return false;
     } else {
-        // SAFETY: caller guarantees `data` to point at `len` bytes of initialized memory, and
-        // `len <= isize::MAX` was checked above.
+        // SAFETY: `data` was checked non-null above, alignment of `u8` is 1, `len <= isize::MAX`
+        // was checked above, and the caller guarantees under `# Safety` that `data` points to a
+        // single live allocation of `len` initialized bytes not mutated during the call.
         unsafe { slice::from_raw_parts(data, len) }
     };
 
-    // SAFETY: `out_data` is checked non-null above and caller guarantees it is dereferenceable.
-    let out_ptr = unsafe { *out_data };
+    let out_ptr = *out_data;
     let out_buf = if out_ptr.is_null() {
         None
     } else {
-        // SAFETY: `out_len` is checked non-null above and caller guarantees it is initialized.
-        let cap = unsafe { *out_len };
+        let cap = *out_len;
         if cap > isize::MAX as usize {
             return false;
         }
-        // SAFETY: caller guarantees `*out_data` points at a memory region of at least `*out_len`
-        // bytes, and `cap <= isize::MAX` was checked above.
+        // SAFETY: `out_ptr` was checked non-null above, alignment of `MaybeUninit<u8>` is 1,
+        // `cap <= isize::MAX` was checked above, and the caller guarantees under `# Safety` that
+        // `*out_data` points to a single live allocation valid for writes of at least `*out_len`
+        // bytes with exclusive access during the call.
         Some(unsafe { slice::from_raw_parts_mut(out_ptr, cap) })
     };
     let Some(out) = encoder.compress(data, out_buf) else {
         return false;
     };
-    // SAFETY: caller guarantees that `out_data` and `out_len` are dereferenceable.
-    unsafe {
-        if out_ptr.is_null() {
-            out_data.write(out.as_ptr() as *mut MaybeUninit<u8>);
-        }
-        out_len.write(out.len());
+    if out_ptr.is_null() {
+        *out_data = out.as_ptr() as *mut MaybeUninit<u8>;
     }
+    *out_len = out.len();
     true
 }
 
 /// Returns an upper bound on the number of bytes needed to encode `in_size` bytes of data with the
-/// given encoder.
-///
-/// # Safety
-/// `encoder` must be a valid Encoder created by RBrotliEncMakeEncoder that has not been
-/// freed yet. During the call to `RBrotliEncMaxRequiredSize`, the referenced encoder must not be
-/// mutated.
+/// given encoder, or `0` if `encoder` is null.
 #[no_mangle]
-pub unsafe extern "C" fn RBrotliEncMaxRequiredSize(
-    encoder: *const RBrotliEncoder,
+pub extern "C" fn RBrotliEncMaxRequiredSize(
+    encoder: Option<&RBrotliEncoder>,
     in_size: usize,
 ) -> usize {
-    // SAFETY: caller guarantees the pointer to be dereferenceable, that the pointer points to a
-    // valid encoder created with RBrotliEncMakeEncoder, and that the encoder will not be
-    // mutated during the call.
-    let encoder = unsafe { &*encoder };
-    encoder.max_required_size(in_size)
+    encoder.map_or(0, |encoder| encoder.max_required_size(in_size))
 }
 
-/// Frees `encoder`.
-///
-/// # Safety
-/// `encoder` must be a valid Encoder created by RBrotliEncMakeEncoder that has not been
-/// freed yet; the encoder must not be used afterwards.
+/// Frees `encoder`. Does nothing if `encoder` is null.
 #[no_mangle]
-pub unsafe extern "C" fn RBrotliEncFreeEncoder(encoder: *mut RBrotliEncoder) {
-    if encoder.is_null() {
-        return;
-    }
-    // SAFETY: caller guarantees the pointer to be returned by RBrotliEncMakeEncoder, which uses
-    // Box::into_raw, and `RBrotliEncFreeEncoder` not to have been called yet.
-    drop(unsafe { Box::from_raw(encoder) });
+pub extern "C" fn RBrotliEncFreeEncoder(encoder: Option<Box<RBrotliEncoder>>) {
+    drop(encoder);
 }
 
 /// Returns true if this machine is supported by the encoder.
@@ -141,69 +122,77 @@ pub extern "C" fn RBrotliEncIsSupported() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ptr::{self, NonNull};
+    use std::ptr;
 
     #[test]
-    fn test_free_null_encoder() {
-        // SAFETY: `RBrotliEncFreeEncoder` handles null pointers as a no-op.
-        unsafe { RBrotliEncFreeEncoder(ptr::null_mut()) };
-    }
+    fn test_null_arguments_are_safe() {
+        RBrotliEncFreeEncoder(None);
+        assert_eq!(RBrotliEncMaxRequiredSize(None, 123), 0);
 
-    #[test]
-    fn test_compress_invalid_args_before_deref() {
         let mut out_ptr: *mut MaybeUninit<u8> = ptr::null_mut();
         let mut out_len: usize = 0;
-        let dummy_encoder = NonNull::<RBrotliEncoder>::dangling().as_ptr();
-
-        // SAFETY: Early argument checks reject null `encoder`/`out_data`/`out_len` and
-        // `len > isize::MAX` before dereferencing `encoder`.
-        unsafe {
-            assert!(!RBrotliEncCompress(
-                ptr::null_mut(),
-                ptr::null(),
-                0,
-                &mut out_ptr,
-                &mut out_len,
-            ));
-            assert!(!RBrotliEncCompress(
-                dummy_encoder,
-                ptr::null(),
-                0,
-                ptr::null_mut(),
-                &mut out_len,
-            ));
-            assert!(!RBrotliEncCompress(
-                dummy_encoder,
-                ptr::null(),
-                0,
-                &mut out_ptr,
-                ptr::null_mut(),
-            ));
-            assert!(!RBrotliEncCompress(
-                dummy_encoder,
-                ptr::null(),
-                (isize::MAX as usize) + 1,
-                &mut out_ptr,
-                &mut out_len,
-            ));
-        }
+        // SAFETY: `encoder` is `None`, so `RBrotliEncCompress` returns `false` before reading
+        // `data` or writing output buffers.
+        assert!(!unsafe {
+            RBrotliEncCompress(None, ptr::null(), 0, Some(&mut out_ptr), Some(&mut out_len))
+        });
     }
 
     #[cfg(not(miri))]
     #[test]
-    fn test_compress_ffi_empty_input_and_invalid_out_len() {
+    fn test_compress_and_validation_with_encoder() {
         if !RBrotliEncIsSupported() {
             return;
         }
-        let encoder = RBrotliEncMakeEncoder(0);
-        assert!(!encoder.is_null());
+        let mut encoder = RBrotliEncMakeEncoder(0);
+        assert!(RBrotliEncMaxRequiredSize(Some(&encoder), 0) > 0);
 
-        // Internal buffer with data == null, len == 0, and uninitialized-like out_len == usize::MAX.
         let mut out_ptr: *mut MaybeUninit<u8> = ptr::null_mut();
         let mut out_len: usize = usize::MAX;
-        // SAFETY: `encoder` is valid, `len == 0`, `out_data` and `out_len` are valid.
+
+        // SAFETY: Validation checks reject `None` output pointers, `len > isize::MAX`, and
+        // `data == null` with `len > 0` before dereferencing `data` or `*out_data`.
+        unsafe {
+            assert!(!RBrotliEncCompress(
+                Some(&mut encoder),
+                ptr::null(),
+                0,
+                None,
+                Some(&mut out_len),
+            ));
+            assert!(!RBrotliEncCompress(
+                Some(&mut encoder),
+                ptr::null(),
+                0,
+                Some(&mut out_ptr),
+                None,
+            ));
+            assert!(!RBrotliEncCompress(
+                Some(&mut encoder),
+                ptr::null(),
+                (isize::MAX as usize) + 1,
+                Some(&mut out_ptr),
+                Some(&mut out_len),
+            ));
+            assert!(!RBrotliEncCompress(
+                Some(&mut encoder),
+                ptr::null(),
+                1,
+                Some(&mut out_ptr),
+                Some(&mut out_len),
+            ));
+        }
+
+        // Internal buffer with data == null, len == 0, and uninitialized-like out_len == usize::MAX.
+        // SAFETY: `encoder` is valid, `len == 0`, and `*out_data` is initialized to null.
         let ok = unsafe {
-            RBrotliEncCompress(encoder, ptr::null(), 0, &mut out_ptr, &mut out_len)
+            RBrotliEncCompress(
+                Some(&mut encoder),
+                ptr::null(),
+                0,
+                Some(&mut out_ptr),
+                Some(&mut out_len),
+            )
         };
         assert!(ok);
         assert!(!out_ptr.is_null());
@@ -213,14 +202,19 @@ mod tests {
         let mut dummy = MaybeUninit::<u8>::uninit();
         let mut bad_out_ptr: *mut MaybeUninit<u8> = &mut dummy;
         let mut bad_out_len: usize = (isize::MAX as usize) + 1;
-        // SAFETY: `encoder`, `out_data`, `out_len` are valid; `cap > isize::MAX` returns early
-        // without dereferencing `bad_out_ptr`.
+        // SAFETY: `len == 0` and `cap > isize::MAX` returns early without dereferencing
+        // `bad_out_ptr`.
         let ok_bad = unsafe {
-            RBrotliEncCompress(encoder, ptr::null(), 0, &mut bad_out_ptr, &mut bad_out_len)
+            RBrotliEncCompress(
+                Some(&mut encoder),
+                ptr::null(),
+                0,
+                Some(&mut bad_out_ptr),
+                Some(&mut bad_out_len),
+            )
         };
         assert!(!ok_bad);
 
-        // SAFETY: `encoder` was created with `RBrotliEncMakeEncoder` and has not been freed.
-        unsafe { RBrotliEncFreeEncoder(encoder) };
+        RBrotliEncFreeEncoder(Some(encoder));
     }
 }
