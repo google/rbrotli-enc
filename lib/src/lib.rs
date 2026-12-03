@@ -11,13 +11,23 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
+mod block_split;
 mod compress;
 mod constants;
+mod context;
+mod fast_onepass;
 mod hashtable;
 mod huffman;
 mod map_to_sym;
 mod metablock;
+mod q11;
+mod static_dict;
+mod stream;
 
 pub use compress::Encoder;
+pub use hashtable::PreparedDictionary;
+pub use stream::{
+    StreamError, StreamOp, StreamResult, StreamStatus, StreamingEncoder, StreamingWriter,
+};
