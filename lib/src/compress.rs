@@ -3649,8 +3649,8 @@ Strict-Transport-Security: max-age=31536000; includeSubDomains
         }
 
         let mut tiny_enc =
-            EncoderInternal::<ArchQ3>::with_test_tier((12, 4, 1), 10, QualityCfg::Q3, false, 11);
-        let tiny_pat = &pat[..pat.len().min(3200)];
+            EncoderInternal::<ArchQ3>::with_test_tier((13, 4, 1), 10, QualityCfg::Q3, false, 11);
+        let tiny_pat = &pat[..pat.len().min(4800)];
         for _ in 0..2 {
             tiny_enc.encode_multi(tiny_pat, |_, _| 800, |_, _, _| {});
         }
