@@ -1270,16 +1270,37 @@ fn maybe_par4<A: Send, B: Send, C: Send, D: Send>(
     fd: impl FnOnce(&mut [HuffmanCodeEntry]) -> D + Send,
 ) -> (A, B, C, D) {
     if parallel && !cfg!(target_family = "wasm") {
+        use std::sync::Mutex;
+        let mb = Mutex::new(Some(fb));
+        let mc = Mutex::new(Some(fc));
+        let md = Mutex::new(Some(fd));
         std::thread::scope(|s| {
-            let hb_b = s.spawn(|| fb(&mut vec![HuffmanCodeEntry::default(); MAX_HUFFMAN_ALPHABET]));
-            let hb_c = s.spawn(|| fc(&mut vec![HuffmanCodeEntry::default(); MAX_HUFFMAN_ALPHABET]));
-            let hb_d = s.spawn(|| fd(&mut vec![HuffmanCodeEntry::default(); MAX_HUFFMAN_ALPHABET]));
-            (
-                fa(hb),
-                hb_b.join().unwrap(),
-                hb_c.join().unwrap(),
-                hb_d.join().unwrap(),
-            )
+            macro_rules! try_spawn {
+                ($slot:ident) => {
+                    std::thread::Builder::new()
+                        .spawn_scoped(s, || {
+                            let f = $slot.lock().unwrap().take().unwrap();
+                            f(&mut vec![HuffmanCodeEntry::default(); MAX_HUFFMAN_ALPHABET])
+                        })
+                        .ok()
+                };
+            }
+            let hb_b = try_spawn!(mb);
+            let hb_c = try_spawn!(mc);
+            let hb_d = try_spawn!(md);
+            let a = fa(hb);
+            macro_rules! finish {
+                ($handle:ident, $slot:ident) => {
+                    match $handle {
+                        Some(h) => h.join().unwrap(),
+                        None => ($slot.lock().unwrap().take().unwrap())(hb),
+                    }
+                };
+            }
+            let b = finish!(hb_b, mb);
+            let c = finish!(hb_c, mc);
+            let d = finish!(hb_d, md);
+            (a, b, c, d)
         })
     } else {
         (fa(hb), fb(hb), fc(hb), fd(hb))
