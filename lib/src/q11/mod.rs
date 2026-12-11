@@ -730,8 +730,9 @@ where
             .map(|(i, x)| f(i, x, single_scratch))
             .collect();
     }
-    if pool.len() < workers {
-        pool.resize_with(workers, init_scratch);
+    let extra_workers = workers - 1;
+    if pool.len() < extra_workers {
+        pool.resize_with(extra_workers, init_scratch);
     }
     let next = AtomicUsize::new(0);
     let slots: Vec<Mutex<(Option<In>, Option<Out>)>> = items
@@ -739,9 +740,18 @@ where
         .map(|x| Mutex::new((Some(x), None)))
         .collect();
     std::thread::scope(|s| {
-        for scratch in &mut pool[..workers] {
+        let run_worker = |scratch: &mut S| loop {
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            if idx >= count {
+                break;
+            }
+            let item = slots[idx].lock().unwrap().0.take().unwrap();
+            let out = f(idx, item, scratch);
+            slots[idx].lock().unwrap().1 = Some(out);
+        };
+        for scratch in &mut pool[..extra_workers] {
             let (next_ref, slots_ref, f_ref) = (&next, &slots, &f);
-            s.spawn(move || loop {
+            let _ = std::thread::Builder::new().spawn_scoped(s, move || loop {
                 let idx = next_ref.fetch_add(1, Ordering::Relaxed);
                 if idx >= count {
                     break;
@@ -751,6 +761,9 @@ where
                 slots_ref[idx].lock().unwrap().1 = Some(out);
             });
         }
+        // Always execute one worker on the calling thread so work completes even if all
+        // auxiliary thread spawns fail under OS thread/memory limits (`EAGAIN`/`ENOMEM`).
+        run_worker(single_scratch);
     });
     slots
         .into_iter()

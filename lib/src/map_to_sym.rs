@@ -1079,6 +1079,9 @@ pub(crate) fn emit_cmd_and_lits<const DETACH: bool, const N: usize, D: SimdDescr
             }
         }
         if lit_len <= 4 {
+            debug_assert!(lit_start
+                .checked_add(lit_len)
+                .is_some_and(|end| end <= prefix.len()));
             if let Some(ls) = prefix.get(lit_start..lit_start + lit_len) {
                 let q0 = pack_lits_1_to_4_bounded(ls, lit_lut);
                 emit_q!([(q0.0, q0.1)]);
@@ -1086,6 +1089,9 @@ pub(crate) fn emit_cmd_and_lits<const DETACH: bool, const N: usize, D: SimdDescr
             return;
         }
     }
+    debug_assert!(lit_start
+        .checked_add(lit_len)
+        .is_some_and(|end| end <= prefix.len()));
     if let Some(ls) = prefix.get(lit_start..lit_start + lit_len) {
         cur.put_bounded(iac_nb, iac_b);
         emit_literals_mode::<D, DETACH>(d, ls, lit_lut, cur);

@@ -151,7 +151,7 @@ macro_rules! def_arch {
                 md: &mut MetablockSink<'_>,
             ) {
                 if !D::IS_EMULATED {
-                    let eff_lw = env.large_window && env.win.1 > FAST_LDM_MIN_DIST;
+                    let eff_lw = env.large_window && (env.has_dict || env.win.1 > FAST_LDM_MIN_DIST);
                     match (ht.pos_bits, ht.ways, ht.ht4_ways, eff_lw, env.has_dict) {
                         $(($pb, $w, $h4w, false, false) => {
                             def_arch!(@call $pb, $w, $h4w, Self, false, false, ht, env, state, md, d);
@@ -4107,6 +4107,7 @@ impl HashTable {
                 self.max_vpos_used = self.next_vpos;
             } else {
                 self.clear_dirty_buffers();
+                self.dirty = true;
                 self.next_vpos = eff_wsize + 1;
                 self.max_vpos_used = self.next_vpos;
             }

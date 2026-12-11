@@ -1268,4 +1268,14 @@ mod test {
             .join()
             .unwrap();
     }
+
+    #[test]
+    fn test_c_header_in_sync() {
+        let generated = include_str!(concat!(env!("OUT_DIR"), "/rbrotli_enc.h"));
+        let checked_in = include_str!("../rbrotli_enc.h");
+        assert_eq!(
+            checked_in, generated,
+            "clib/rbrotli_enc.h is out of sync; re-run with RBROTLI_UPDATE_HEADER=1 cargo build -p rbrotli-enc-clib"
+        );
+    }
 }

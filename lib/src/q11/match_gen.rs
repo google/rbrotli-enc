@@ -742,7 +742,13 @@ impl MatchGenScratch {
     fn prepare_h10(
         &mut self,
         data: &[u8],
-        (buf_start, chunk_start, ring_cap, comp_cap): (usize, usize, usize, usize),
+        (buf_start, chunk_start, chunk_end, ring_cap, comp_cap): (
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+        ),
         (bucket_bits, ht3_bits): (usize, usize),
     ) -> usize {
         assert!(ring_cap.is_power_of_two() && ring_cap >= 64 && comp_cap >= 4);
@@ -757,7 +763,11 @@ impl MatchGenScratch {
             && self.comp_cap == comp_cap
             && (self.inc.0, self.inc.1, self.inc.3) == (cur_id, data.len(), chunk_start)
             && self.inc.2 <= buf_start
+            && self.vpos_base.saturating_add(chunk_end - self.buf_origin) < (u32::MAX as usize) - 2
         {
+            self.max_vpos_used = self
+                .max_vpos_used
+                .max(self.vpos_base + (chunk_end - self.buf_origin));
             return chunk_start;
         }
         let b_realloc = n_buckets > self.buckets.capacity();
@@ -779,7 +789,7 @@ impl MatchGenScratch {
             self.dirty_ht3.max(n_ht3)
         };
         self.ht3_shift = (32 - ht3_bits) as u32;
-        let span = data.len() - buf_start;
+        let span = chunk_end - buf_start;
         let gap = 2usize;
         if self.max_vpos_used == 0 {
             self.vpos_base = 1;
@@ -1092,7 +1102,13 @@ fn build_chunk_matches_impl<D: SimdDescriptor>(
     );
     let seed_from = scratch.prepare_h10(
         h10_data,
-        (h10_buf_start, h10_chunk_start, ring_cap, comp_cap),
+        (
+            h10_buf_start,
+            h10_chunk_start,
+            h10_chunk_end,
+            ring_cap,
+            comp_cap,
+        ),
         (bucket_bits, ht3_bits),
     );
     if seed_from < h10_chunk_start {

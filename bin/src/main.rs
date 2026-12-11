@@ -193,6 +193,16 @@ fn run_cli(args: Args) -> Result<()> {
             );
         }
     }
+    if let (Some(ref dict_path), Some(ref om)) = (&args.dictionary, &out_meta) {
+        if let Ok(dm) = fs::metadata(dict_path) {
+            if is_same_regular_meta(dict_path, &dm, &args.output, om) {
+                bail!(
+                    "Refusing to overwrite dictionary file '{}' in place",
+                    dict_path.display()
+                );
+            }
+        }
+    }
     let non_regular_in = in_meta.as_ref().is_some_and(|m| !m.is_file());
     let non_regular_out = out_meta.as_ref().is_some_and(|m| !m.is_file());
     if (args.stream || use_stdin || use_stdout || non_regular_in) && args.num_reps > 1 {
@@ -247,6 +257,15 @@ fn run_cli(args: Args) -> Result<()> {
         })?;
         (in_bytes, out_bytes, 1, start.elapsed().as_secs_f64())
     } else {
+        if let Some(ref im) = in_meta {
+            let raw_len = usize::try_from(im.len()).unwrap_or(usize::MAX);
+            if Encoder::max_required_size_for(args.quality, raw_len) > isize::MAX as usize {
+                bail!(
+                    "Input size {} exceeds one-shot encoder buffer limit; re-run with --stream",
+                    im.len()
+                );
+            }
+        }
         let input = fs::read(&args.input)?;
         let mut encoder = Encoder::with_threads(args.quality, args.lgwin, args.threads);
         let max_req = encoder.max_required_size(input.len());
@@ -399,6 +418,21 @@ mod tests {
         )
         .is_err());
         assert!(load_dictionary(&dir, 5, 24).is_err());
+        // Overwriting `--dictionary` in place is rejected without modifying the dictionary.
+        let dict_file = dir.join("dict.bin");
+        fs::write(&dict_file, b"preserved dictionary bytes").unwrap();
+        assert!(run_cli(
+            Args::try_parse_from([
+                "rbrotli-enc",
+                "-d",
+                dict_file.to_str().unwrap(),
+                valid_in.to_str().unwrap(),
+                dict_file.to_str().unwrap(),
+            ])
+            .unwrap(),
+        )
+        .is_err());
+        assert_eq!(fs::read(&dict_file).unwrap(), b"preserved dictionary bytes");
         #[cfg(unix)]
         {
             use std::os::fd::AsFd as _;

@@ -39,7 +39,10 @@ fn aligned_layout<T>(len: usize) -> Layout {
 fn hugepage_layout_params(layout: Layout) -> Option<(usize, usize)> {
     let hp_align = layout.align().max(HUGEPAGE_SIZE);
     let mapped_len = layout.size().checked_add(hp_align - 1)? & !(hp_align - 1);
-    if mapped_len > isize::MAX as usize || mapped_len.checked_add(hp_align).is_none() {
+    if mapped_len
+        .checked_add(hp_align)
+        .is_none_or(|alloc_len| alloc_len > isize::MAX as usize)
+    {
         return None;
     }
     Some((hp_align, mapped_len))
@@ -341,13 +344,14 @@ mod tests {
     #[cfg(all(target_os = "linux", not(miri)))]
     #[test]
     fn test_hugepage_layout_params_rejects_isize_max_roundup() {
-        let max_aligned = (isize::MAX as usize) & !(HUGEPAGE_SIZE - 1);
+        let max_mapped = ((isize::MAX as usize) & !(HUGEPAGE_SIZE - 1)) - HUGEPAGE_SIZE;
         assert_eq!(
-            hugepage_layout_params(Layout::from_size_align(max_aligned, 64).unwrap()),
-            Some((HUGEPAGE_SIZE, max_aligned))
+            hugepage_layout_params(Layout::from_size_align(max_mapped, 64).unwrap()),
+            Some((HUGEPAGE_SIZE, max_mapped))
         );
         for layout in [
-            Layout::from_size_align(max_aligned + 64, 64).unwrap(),
+            Layout::from_size_align(max_mapped + 64, 64).unwrap(),
+            Layout::from_size_align(max_mapped + HUGEPAGE_SIZE, 64).unwrap(),
             Layout::from_size_align((isize::MAX as usize) & !63, 64).unwrap(),
             Layout::from_size_align(isize::MAX as usize, 1).unwrap(),
         ] {

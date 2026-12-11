@@ -3048,7 +3048,8 @@ impl Encoder {
     }
 
     fn with_tls<R>(quality: u32, lgwin: u32, f: impl FnOnce(&mut Encoder) -> R) -> R {
-        TLS_ENCODER.with(|cell| {
+        let mut f = Some(f);
+        match TLS_ENCODER.try_with(|cell| {
             let enc = cell
                 .try_borrow_mut()
                 .ok()
@@ -3079,8 +3080,14 @@ impl Encoder {
                 cell,
                 enc: Some(enc),
             };
-            f(guard.enc.as_mut().unwrap())
-        })
+            (f.take().unwrap())(guard.enc.as_mut().unwrap())
+        }) {
+            Ok(res) => res,
+            Err(_) => {
+                let mut enc = Encoder::with_threads(quality, lgwin, 1);
+                (f.take().unwrap())(&mut enc)
+            }
+        }
     }
 
     /// One-shot compression using a reusable thread-local encoder into caller-provided `out_buf`.
@@ -5067,6 +5074,45 @@ Strict-Transport-Security: max-age=31536000; includeSubDomains
                     .unwrap()
                     .to_vec();
                 assert_eq!(decompress_brotli_with_dict(&c2, &lw_dict), block);
+            }
+
+            // Verify `SIMD == Emu128` parity when `large_window && has_dict && data.len() <= 32 KiB`
+            // with `dict > 32 KiB` (lazy dict backward extension + Large Window static dictionary).
+            let mut small_data =
+                b"XX_LargeWindowDictionaryPattern_0123456789abcdef_ABCDEF_ ".to_vec();
+            small_data.extend_from_slice(
+                b"Information about international government policy and university research! ",
+            );
+            small_data.extend_from_slice(&lw_dict[100..260]);
+            for q in [3u32, 5] {
+                let prep = PreparedDictionary::with_lgwin(&lw_dict, q, 26);
+                let run = |use_simd: bool| {
+                    let mut out = vec![0u8; max_two_pass_output_size(small_data.len())];
+                    let mut bw = BitWriter::new(&mut out);
+                    if q == 3 {
+                        let mut e = EncoderInternal::<ArchQ35>::with_test_tier(
+                            (25, 4, 1),
+                            26,
+                            QualityCfg::Q3,
+                            true,
+                            14,
+                        );
+                        e.compress_one_shot(&small_data, Some(&prep), &mut bw, use_simd);
+                    } else {
+                        let mut e = EncoderInternal::<ArchQ56>::with_test_tier(
+                            (25, 8, 1),
+                            26,
+                            QualityCfg::Q5,
+                            true,
+                            15,
+                        );
+                        e.compress_one_shot(&small_data, Some(&prep), &mut bw, use_simd);
+                    }
+                    bw.finalize().to_vec()
+                };
+                let (s_out, p_out) = (run(true), run(false));
+                assert_eq!(s_out, p_out, "Q{q} LW+dict SIMD != Emu128");
+                assert_eq!(decompress_brotli_with_dict(&s_out, &lw_dict), small_data);
             }
         }
     }

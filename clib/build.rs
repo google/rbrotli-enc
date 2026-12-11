@@ -20,22 +20,20 @@ fn main() {
     println!("cargo:rerun-if-changed=src/lib.rs");
     println!("cargo:rerun-if-changed=cbindgen.toml");
     println!("cargo:rerun-if-changed=rbrotli_enc.h");
+    println!("cargo:rerun-if-env-changed=RBROTLI_UPDATE_HEADER");
     let crate_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let header_path = crate_dir.join("rbrotli_enc.h");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let mut buf = Vec::new();
     cbindgen::generate(&crate_dir)
         .expect("Unable to generate bindings")
         .write(&mut buf);
-    let existing = fs::read(&header_path).ok();
-    if existing.as_deref() != Some(buf.as_slice()) {
-        if let Err(err) = fs::write(&header_path, &buf) {
-            if existing.is_some() {
-                println!(
-                    "cargo:warning=Skipping rbrotli_enc.h update on read-only source tree: {err}"
-                );
-            } else {
-                panic!("Unable to create rbrotli_enc.h: {err}");
-            }
+    fs::write(out_dir.join("rbrotli_enc.h"), &buf).expect("Unable to write OUT_DIR/rbrotli_enc.h");
+    if env::var_os("RBROTLI_UPDATE_HEADER").is_some() {
+        let header_path = crate_dir.join("rbrotli_enc.h");
+        if fs::read(&header_path).ok().as_deref() != Some(buf.as_slice()) {
+            let tmp = crate_dir.join(format!(".rbrotli_enc.h.tmp.{}", std::process::id()));
+            fs::write(&tmp, &buf).expect("Unable to write temporary rbrotli_enc.h");
+            fs::rename(&tmp, &header_path).expect("Unable to atomically replace rbrotli_enc.h");
         }
     }
 }

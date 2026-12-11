@@ -209,7 +209,7 @@ pub(crate) fn histogram_distance_slice_simd<D: SimdDescriptor>(
     b: &[u32],
     total_b: u32,
 ) -> i32 {
-    if D::IS_EMULATED {
+    if D::IS_EMULATED || (total_a as u64) + (total_b as u64) > 7_500_000 {
         return histogram_distance_slice_portable(a, total_a, b, total_b);
     }
     d.call(
@@ -261,7 +261,7 @@ pub(crate) fn histogram_distance_slice_simd<D: SimdDescriptor>(
 /// Fast JSD bit-cost divergence over arbitrary-length `[u32]` histograms (`Literal`, `IAC`, `Distance`).
 #[inline]
 pub(crate) fn histogram_distance_slice(a: &[u32], total_a: u32, b: &[u32], total_b: u32) -> i32 {
-    if (total_a as u64) + (total_b as u64) <= 8_000_000 {
+    if (total_a as u64) + (total_b as u64) <= 7_500_000 {
         return with_simd!(true, |d| histogram_distance_slice_simd(
             d, a, total_a, b, total_b
         ));

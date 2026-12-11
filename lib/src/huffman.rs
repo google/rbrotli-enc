@@ -262,7 +262,7 @@ fn build_from_counts<const RAW_CAP: usize>(
 impl<'a> HuffmanCode<'a> {
     #[inline(always)]
     pub(crate) fn from_lut(code: &'a [HuffmanCodeEntry]) -> Self {
-        debug_assert!(code.iter().any(|e| e.len != 0));
+        debug_assert!(code.iter().filter(|e| e.len != 0).count() >= 2);
         Self {
             code,
             singleton: None,
@@ -329,7 +329,7 @@ impl<'a> HuffmanCode<'a> {
                 nz_count += 1;
             }
         }
-        assert_ne!(nz_count, 0);
+        assert!(nz_count >= 2);
         if nz_count <= 4 {
             nonzero_syms[..nz_count].sort_unstable_by_key(|&x| (self.code[x as usize].len, x));
             return self.write_simple_tree(&nonzero_syms[..nz_count], sink);

@@ -289,8 +289,13 @@ impl<'a> BitWriter<'a> {
         let base_len = out_vec.len();
         let (written_len, carry) = {
             let spare = &mut out_vec.spare_capacity_mut()[..cap];
+            let spare_addr = spare.as_ptr().addr();
             let mut bw = BitWriter::new_uninit_with_carry(spare, carry_bits, carry_byte);
             f(&mut bw);
+            assert!(
+                bw.buf.as_ptr().addr() == spare_addr && bw.buf.len() == cap,
+                "BitWriter::append_to_vec closure replaced the BitWriter"
+            );
             if pad_to_byte {
                 (bw.finalize().len(), (0, 0))
             } else {
@@ -298,8 +303,9 @@ impl<'a> BitWriter<'a> {
                 (written.len(), (tail_nbits as u8, tail_bits as u8))
             }
         };
-        // SAFETY: `BitWriter` initializes `0..written_len` (`written_len <= cap`), and `reserve`
-        // ensured `base_len + written_len <= base_len + cap <= out_vec.capacity()`.
+        // SAFETY: `bw.buf` was verified to still point to `out_vec`'s exclusively borrowed
+        // `cap`-byte spare slice, `BitWriter` initializes `0..written_len` (`written_len <= cap`),
+        // and `reserve` ensured `base_len + written_len <= base_len + cap <= out_vec.capacity()`.
         unsafe { out_vec.set_len(base_len + written_len) };
         carry
     }
@@ -876,5 +882,28 @@ mod tests {
         ref_bw.write(6, 0b10_1101);
         ref_bw.write_bytes_aligned(b"XY");
         assert_eq!(&out[1..], ref_bw.finalize());
+    }
+
+    #[test]
+    #[should_panic(expected = "closure replaced the BitWriter")]
+    fn test_append_to_vec_rejects_replaced_bitwriter() {
+        struct Cleanup(*mut [u8]);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` came from `Box::into_raw` and `bw` has already dropped on unwind.
+                unsafe { drop(Box::from_raw(self.0)) };
+            }
+        }
+        let mut out = Vec::<u8>::new();
+        let raw = Box::into_raw(vec![0u8; 4096].into_boxed_slice());
+        let _cleanup = Cleanup(raw);
+        // SAFETY: `raw` is exclusively owned for the duration of `append_to_vec`; equivalent to
+        // safe `Box::leak` while freeing on unwind so Miri leak checks stay clean.
+        let decoy: &'static mut [u8] = unsafe { &mut *raw };
+        BitWriter::append_to_vec(&mut out, 16, 0, 0, true, |bw| {
+            let mut other = BitWriter::new(decoy);
+            other.write_bytes_aligned(&[0x42; 1024]);
+            *bw = other;
+        });
     }
 }
