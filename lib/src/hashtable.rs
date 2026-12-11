@@ -1009,7 +1009,7 @@ impl SliceCostModel {
         let Some(stats) = self.cmd_stats.first() else {
             return;
         };
-        let log_iac = log2_u64_q5((stats.copy_tot + stats.imp_tot).max(1) as u64);
+        let log_iac = log2_u64_q5((stats.copy_tot as u64 + stats.imp_tot as u64).max(1));
         let fill = |cnts: &[u32], out: &mut [u16], ins_e: i32, min_c: i32| {
             for (c, (&cnt, slot)) in cnts.iter().zip(out).enumerate() {
                 let h = (log_iac - log2_u64_q5(cnt.max(1) as u64) + ins_e).clamp(min_c, 480);
@@ -1051,7 +1051,7 @@ impl SliceCostModel {
         if n == 0 {
             return;
         }
-        if stats.copy_tot > 16_384 {
+        if stats.copy_tot.saturating_add(stats.imp_tot) > 16_384 {
             let decay = |s: &mut [u32]| {
                 s.iter_mut().for_each(|v| *v = (*v >> 1).max(1));
                 s.iter().sum()
@@ -2184,13 +2184,14 @@ impl<'a> LdmScanner<'a> {
         if D::IS_EMULATED {
             self.scan_scalar(d, params, p, scan_end);
         } else {
-            d.call(
+            let d256 = d.maybe_downgrade_256bit();
+            d256.call(
                 #[inline(always)]
                 |d| {
-                    if const { D::BYTES == 32 } {
-                        self.scan_simd_loop::<36, D>(d, params, p, scan_end);
+                    if const { D::Descriptor256::BYTES == 32 } {
+                        self.scan_simd_loop::<36, _>(d, params, p, scan_end);
                     } else {
-                        self.scan_simd_loop::<20, D>(d, params, p, scan_end);
+                        self.scan_simd_loop::<20, _>(d, params, p, scan_end);
                     }
                 },
             );
@@ -4072,6 +4073,11 @@ impl HashTable {
     }
 
     pub(crate) fn ensure_vpos_capacity(&mut self, eff_wsize: usize, block_len: usize) {
+        debug_assert!(
+            eff_wsize.saturating_add(block_len) < max_virtual_pos(self.pos_bits),
+            "eff_wsize={eff_wsize} + block_len={block_len} exceeds pos_bits={} capacity",
+            self.pos_bits
+        );
         if self.next_vpos + block_len > max_virtual_pos(self.pos_bits) {
             let shift = self.next_vpos.saturating_sub(eff_wsize + 1);
             if shift > 0 {
@@ -4098,6 +4104,10 @@ impl HashTable {
                     ldm.shift_back(s32);
                 }
                 self.next_vpos -= shift;
+                self.max_vpos_used = self.next_vpos;
+            } else {
+                self.clear_dirty_buffers();
+                self.next_vpos = eff_wsize + 1;
                 self.max_vpos_used = self.next_vpos;
             }
         }
@@ -4290,6 +4300,7 @@ def_parse_slice_interior!(|ht, simd, large_window, has_dict, env, state, md| {
     };
     let lw_ldm = large_window && !ldm_spans.is_empty();
     let eff_w32 = eff_wsize as u32;
+    let ht_has_dict = has_dict && qcfg.seed_ht_dict;
     let (d_len, d_full_len, max_dict_pos) = if has_dict {
         (
             active_dict.len(),
@@ -4299,7 +4310,11 @@ def_parse_slice_interior!(|ht, simd, large_window, has_dict, env, state, md| {
     } else {
         (0, 0, 0)
     };
-    let (max_d4, lazy_margin) = (model.max_d4.min(eff_w32), model.lazy_margin);
+    let ht_d_len = if ht_has_dict { d_len } else { 0 };
+    let max_d4 = model
+        .max_d4
+        .min(wsize.min(d_len.saturating_add(data.len())) as u32);
+    let lazy_margin = model.lazy_margin;
     let max_dict_chunks: usize = if const { C::STEP_SHIFT == 5 } || qcfg.seed_ht_dict {
         2
     } else {
@@ -4385,7 +4400,7 @@ def_parse_slice_interior!(|ht, simd, large_window, has_dict, env, state, md| {
             }
         }
 
-        if pctx.scan_main_candidates::<C, _>(simd, has_dict, at_pos, &dists, mask, &mut best) {
+        if pctx.scan_main_candidates::<C, _>(simd, ht_has_dict, at_pos, &dists, mask, &mut best) {
             best_is_rep = false;
         }
         let max_local_for_dict = if C::FAST_MATCHING {
@@ -4496,7 +4511,7 @@ def_parse_slice_interior!(|ht, simd, large_window, has_dict, env, state, md| {
                 if d4 != 0 && d4 != best.dist {
                     let len4 = pctx.lookback_len(
                         simd,
-                        has_dict,
+                        ht_has_dict,
                         at_pos,
                         d4 as usize,
                         best.len,
@@ -4531,8 +4546,14 @@ def_parse_slice_interior!(|ht, simd, large_window, has_dict, env, state, md| {
             if ht.is_ht4_one(simd) {
                 let d4 = ht.search_ht4_one(simd, p32, vpos, eff_w32);
                 if d4 != 0 && d4 != best.dist {
-                    let len4 =
-                        pctx.lookback_len(simd, has_dict, at_pos, d4 as usize, 0, (false, false));
+                    let len4 = pctx.lookback_len(
+                        simd,
+                        ht_has_dict,
+                        at_pos,
+                        d4 as usize,
+                        0,
+                        (false, false),
+                    );
                     if len4 >= 4 && (len4 > best.len || d4 < best.dist) {
                         let gain = pctx.score(acfg, len4, d4);
                         if gain > best.gain {
@@ -4552,7 +4573,7 @@ def_parse_slice_interior!(|ht, simd, large_window, has_dict, env, state, md| {
                         }
                         let len4 = pctx.lookback_len(
                             simd,
-                            has_dict,
+                            ht_has_dict,
                             at_pos,
                             d4 as usize,
                             best4_len,
@@ -4606,7 +4627,7 @@ def_parse_slice_interior!(|ht, simd, large_window, has_dict, env, state, md| {
             if best.len < 4 && prev_vpos3 != 0 {
                 let (d3, max_d3) = (
                     vpos.wrapping_sub(prev_vpos3),
-                    ((pos + d_len).min(wsize) as u32).min(HT3_MAX_DIST),
+                    ((pos + ht_d_len).min(wsize) as u32).min(HT3_MAX_DIST),
                 );
                 if (1..=max_d3).contains(&d3) {
                     let mlen3 = match at_pos.lookback_sub::<8, 0>(d3 as usize) {
@@ -4618,7 +4639,7 @@ def_parse_slice_interior!(|ht, simd, large_window, has_dict, env, state, md| {
                                 pctx.cross_len(false, d3 as usize, 0)
                             }
                         }
-                        None => pctx.cross_len(has_dict, d3 as usize, 0),
+                        None => pctx.cross_len(ht_has_dict, d3 as usize, 0),
                     };
                     if mlen3 >= 3 && mlen3 > best.len {
                         let gain = pctx.score(acfg, mlen3, d3);
@@ -4699,8 +4720,14 @@ def_parse_slice_interior!(|ht, simd, large_window, has_dict, env, state, md| {
                         copy_len: 0,
                         gain: best.gain + 16,
                     };
-                    let mut found1 = pctx1
-                        .scan_main_candidates::<C, _>(simd, has_dict, at_p1, &dists, m1, &mut b1);
+                    let mut found1 = pctx1.scan_main_candidates::<C, _>(
+                        simd,
+                        ht_has_dict,
+                        at_p1,
+                        &dists,
+                        m1,
+                        &mut b1,
+                    );
                     if has_dict && b1.len < nice_len && p1 < max_dict_pos {
                         if let Some(raw_idx) = env.raw_dict_idx {
                             found1 |= pctx1.scan_raw_dict_candidates::<C, _>(
@@ -4882,16 +4909,19 @@ impl HashTable {
             } else {
                 (0, 0)
             };
-            let max_d = (pos + d_len).min(wsize).min(eff_wsize) as u32;
-            for (d, is_h4) in [
-                (if pos > anchor { ld[0] } else { 0 }, false),
-                (m_d, false),
-                (h4_d, h4_d != m_d),
-                (dm_dict, false),
-                (dh4_dict, true),
+            let ht_has_dict = hd && env.qcfg.seed_ht_dict;
+            let ht_d_len = if ht_has_dict { d_len } else { 0 };
+            let max_d_dict = (pos + d_len).min(wsize) as u32;
+            let max_d_ht = (pos + ht_d_len).min(wsize).min(eff_wsize) as u32;
+            for (d, is_h4, allow_dict, max_d) in [
+                (if pos > anchor { ld[0] } else { 0 }, false, hd, max_d_dict),
+                (m_d, false, ht_has_dict, max_d_ht),
+                (h4_d, h4_d != m_d, ht_has_dict, max_d_ht),
+                (dm_dict, false, hd, max_d_dict),
+                (dh4_dict, true, hd, max_d_dict),
             ] {
                 if (1..=max_d).contains(&d) && (!acfg.fast || !is_h4 || d <= env.model.max_d4) {
-                    let mlen = pctx.cross_len(hd, d as usize, 0);
+                    let mlen = pctx.cross_len(allow_dict, d as usize, 0);
                     let _ = best.try_lz(mlen, mlen, d, &pctx, acfg);
                 }
             }
@@ -4948,7 +4978,8 @@ impl HashTable {
             return;
         }
         let (data_len, d_len) = (data.len(), if has_dict { active_dict.len() } else { 0 });
-        let eff_wsize = wsize.min(d_len.saturating_add(data_len));
+        let ht_d_len = if qcfg.seed_ht_dict { d_len } else { 0 };
+        let eff_wsize = wsize.min(ht_d_len.saturating_add(data_len));
         self.ensure_vpos_capacity(
             eff_wsize,
             (target_end - slice_start + MAX_COPY_LEN).min(data_len - slice_start),
@@ -5404,5 +5435,59 @@ mod test {
                 },
             );
         }
+    }
+
+    #[test]
+    fn test_ldm_scan_512bit_descriptor_and_imp_tot_decay() {
+        // 1. Verify `FastLdmTable::scan_into_with_desc` handles 512-bit descriptors safely via
+        //    256-bit downgrade and matches `Emu128Descriptor`.
+        let n = if cfg!(miri) { 512 } else { 300_000 };
+        let mut data = vec![0u8; n];
+        let mut x = 0x1234_5678_9ABC_DEF0u64;
+        for b in &mut data {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (x >> 56) as u8;
+        }
+        if n > 280_000 {
+            let chunk = data[1000..3000].to_vec();
+            data[270_000..272_000].copy_from_slice(&chunk);
+        }
+        let emu = Emu128Descriptor::new().unwrap();
+        let mut t_emu = super::FastLdmTable::new();
+        let mut s_emu = Vec::new();
+        t_emu.scan_into_with_desc(emu, 0, &data, 0, n, 512 * 1024, 1, &mut s_emu);
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            if let Some(d) = hwy::Avx512Descriptor::new() {
+                let mut t = super::FastLdmTable::new();
+                let mut s = Vec::new();
+                t.scan_into_with_desc(d, 0, &data, 0, n, 512 * 1024, 1, &mut s);
+                assert_eq!(s, s_emu);
+            }
+            if let Some(d) = hwy::Avx512IclDescriptor::new() {
+                let mut t = super::FastLdmTable::new();
+                let mut s = Vec::new();
+                t.scan_into_with_desc(d, 0, &data, 0, n, 512 * 1024, 1, &mut s);
+                assert_eq!(s, s_emu);
+            }
+        }
+
+        // 2. Verify `SliceCostModel::record_slice_commands` decays `imp_tot` even when `copy_tot == 0`.
+        let mut model = super::SliceCostModel::new_empty();
+        model.ensure_for_config::<super::ArchQ78>();
+        model.cmd_stats.first_mut().unwrap().copy_tot = 0;
+        let ins = vec![0u32; 512];
+        let copy = vec![4u32; 512];
+        let dist = vec![crate::constants::INITIAL_LAST_DISTANCES[0]; 512];
+        for _ in 0..40 {
+            model.record_slice_commands::<super::ArchQ78>((&ins, &copy, &dist));
+        }
+        let stats = model.cmd_stats.first().unwrap();
+        assert!(
+            stats.imp_tot <= 20_000,
+            "imp_tot failed to decay: {}",
+            stats.imp_tot
+        );
     }
 }

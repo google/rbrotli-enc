@@ -193,7 +193,7 @@ pub unsafe extern "C" fn RBrotliEncCompress(
     data: *const u8,
     len: usize,
     out_data: Option<&mut *mut MaybeUninit<u8>>,
-    out_len: Option<&mut usize>,
+    out_len: Option<&mut MaybeUninit<usize>>,
 ) -> bool {
     // SAFETY: Identical caller contract to `RBrotliEncCompressWithDict` with a null dictionary.
     unsafe { RBrotliEncCompressWithDict(encoder, None, data, len, out_data, out_len) }
@@ -207,7 +207,7 @@ pub unsafe extern "C" fn RBrotliEncCompress(
 /// `*out_data` is always read before checking for null and must be initialized (either null or a
 /// valid pointer). `*out_len` is overwritten with the total size of the encoded data; when
 /// `*out_data` is null, `*out_len` is only written and never read (so it may point to
-/// uninitialized memory when called from C, per UCG#414).
+/// uninitialized memory when called from C).
 ///
 /// From C/C++, non-null `encoder`, `dict`, `out_data`, and `out_len` pointers must be properly
 /// aligned, valid for their respective accesses within live allocations for the duration of the
@@ -233,7 +233,7 @@ pub unsafe extern "C" fn RBrotliEncCompressWithDict(
     data: *const u8,
     len: usize,
     out_data: Option<&mut *mut MaybeUninit<u8>>,
-    out_len: Option<&mut usize>,
+    out_len: Option<&mut MaybeUninit<usize>>,
 ) -> bool {
     let (Some(encoder), Some(out_data), Some(out_len)) = (encoder, out_data, out_len) else {
         return false;
@@ -246,7 +246,8 @@ pub unsafe extern "C" fn RBrotliEncCompressWithDict(
     let out_buf = if out_ptr.is_null() {
         None
     } else {
-        let cap = *out_len;
+        // SAFETY: caller guarantees `*out_len` is initialized whenever `*out_data` is non-null.
+        let cap = unsafe { out_len.assume_init() };
         // SAFETY: when `out_ptr` is non-null, caller guarantees `*out_len` writable elements.
         let Some(buf) = (unsafe { raw_mut_slice_strict(out_ptr, cap) }) else {
             return false;
@@ -264,7 +265,7 @@ pub unsafe extern "C" fn RBrotliEncCompressWithDict(
     if out_ptr.is_null() {
         *out_data = internal_ptr;
     }
-    *out_len = written_len;
+    out_len.write(written_len);
     true
 }
 
@@ -569,6 +570,13 @@ pub extern "C" fn RBrotliEncHasMoreOutput(encoder: Option<&RBrotliStreamingEncod
     encoder.is_some_and(|enc| enc.0.has_more_output())
 }
 
+/// Returns `true` if all input ingested so far has been flushed to a byte-aligned `SyncFlush`
+/// boundary and drained from `encoder`'s internal staging buffer.
+#[no_mangle]
+pub extern "C" fn RBrotliEncIsFlushed(encoder: Option<&RBrotliStreamingEncoder>) -> bool {
+    encoder.is_some_and(|enc| enc.0.is_flushed())
+}
+
 /// Returns `true` if `encoder` has emitted `ISLAST = 1` and drained all staged output.
 #[no_mangle]
 pub extern "C" fn RBrotliEncIsFinished(encoder: Option<&RBrotliStreamingEncoder>) -> bool {
@@ -591,8 +599,9 @@ mod test {
         dict: Option<&RBrotliDictionary>,
         payload: &[u8],
     ) -> usize {
-        let (mut out_ptr, mut out_len) = (ptr::null_mut(), usize::MAX);
-        // SAFETY: caller passes initialized `payload` and null `out_ptr`.
+        let mut out_ptr = ptr::null_mut();
+        let mut out_len = MaybeUninit::<usize>::uninit();
+        // SAFETY: caller passes initialized `payload` and null `out_ptr`; `*out_len` may be uninit.
         let ok = unsafe {
             RBrotliEncCompressWithDict(
                 Some(enc),
@@ -603,7 +612,10 @@ mod test {
                 Some(&mut out_len),
             )
         };
-        assert!(ok && !out_ptr.is_null() && out_len > 0 && out_len < usize::MAX);
+        assert!(ok && !out_ptr.is_null());
+        // SAFETY: `RBrotliEncCompressWithDict` initializes `*out_len` on success.
+        let out_len = unsafe { out_len.assume_init() };
+        assert!(out_len > 0 && out_len < usize::MAX);
         out_len
     }
 
@@ -667,7 +679,7 @@ mod test {
         RBrotliEncFreeDictionary(None);
         RBrotliEncFreeEncoder(None);
 
-        let (mut null_chk_ptr, mut null_chk_len) = (ptr::null_mut(), usize::MAX);
+        let (mut null_chk_ptr, mut null_chk_len) = (ptr::null_mut(), MaybeUninit::uninit());
         // SAFETY: Validation checks reject `None` encoder/output arguments and `data == null` with `len > 0`.
         unsafe {
             assert!(RBrotliEncMakeDictionary(ptr::null(), 16, 5, 22).is_none());
@@ -716,7 +728,7 @@ mod test {
             // SAFETY: `enc` is valid; `len == 0` permits null `data`, and `*out_data == NULL` overwrites `empty_len`.
             unsafe {
                 assert!(compress_len(&mut enc, None, prose) < prose.len());
-                let (mut empty_out, mut empty_len) = (ptr::null_mut(), usize::MAX);
+                let (mut empty_out, mut empty_len) = (ptr::null_mut(), MaybeUninit::uninit());
                 assert!(RBrotliEncCompress(
                     Some(&mut enc),
                     ptr::null(),
@@ -724,6 +736,7 @@ mod test {
                     Some(&mut empty_out),
                     Some(&mut empty_len),
                 ));
+                let empty_len = empty_len.assume_init();
                 assert!(!empty_out.is_null() && empty_len > 0 && empty_len < usize::MAX);
             }
             RBrotliEncFreeEncoder(Some(enc));
@@ -794,6 +807,70 @@ mod test {
             }
         }
         RBrotliEncFreeStreamingEncoder(None);
+        assert!(!RBrotliEncIsFlushed(None));
+
+        // Zero-copy (`avail_out == 0`) `FLUSH` while prior staged output is still queued must
+        // append the remaining tail + RFC 7932 §9.2 sync-flush block so draining via
+        // `RBrotliEncTakeOutput` completes the flush cleanly and lets subsequent `PROCESS` work.
+        let mut zc =
+            RBrotliEncMakeStreamingEncoderWithParams(0, if cfg!(miri) { 12 } else { 18 }, 1);
+        let zc_first = vec![b'z'; if cfg!(miri) { 1024 } else { 200_000 }];
+        let zc_second = b"tail after zero-copy flush!";
+        let mut zc_out = Vec::new();
+        // SAFETY: `zc` and input buffers are valid; `avail_out == 0` permits `next_out == NULL`.
+        unsafe {
+            let (mut in_p, mut in_n, mut z_out) = (zc_first.as_ptr(), zc_first.len(), 0usize);
+            assert!(RBrotliEncCompressStream(
+                Some(&mut zc),
+                RBrotliEncStreamOp::RBROTLI_ENC_STREAM_PROCESS,
+                &mut in_n,
+                &mut in_p,
+                &mut z_out,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ));
+            assert_eq!(in_n, 0);
+            assert!(!RBrotliEncIsFlushed(Some(&zc)));
+
+            let mut zero_in = 0usize;
+            assert!(RBrotliEncCompressStream(
+                Some(&mut zc),
+                RBrotliEncStreamOp::RBROTLI_ENC_STREAM_FLUSH,
+                &mut zero_in,
+                ptr::null_mut(),
+                &mut z_out,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ));
+            let mut sz = 0usize;
+            let p = RBrotliEncTakeOutput(Some(&mut zc), Some(&mut sz));
+            assert!(!p.is_null() && sz > 0);
+            zc_out.extend_from_slice(std::slice::from_raw_parts(p, sz));
+            assert!(!RBrotliEncHasMoreOutput(Some(&zc)));
+            assert!(RBrotliEncIsFlushed(Some(&zc)));
+
+            let (mut in2_p, mut in2_n) = (zc_second.as_ptr(), zc_second.len());
+            assert!(RBrotliEncCompressStream(
+                Some(&mut zc),
+                RBrotliEncStreamOp::RBROTLI_ENC_STREAM_FINISH,
+                &mut in2_n,
+                &mut in2_p,
+                &mut z_out,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ));
+            assert_eq!(in2_n, 0);
+            let mut sz2 = 0usize;
+            let p2 = RBrotliEncTakeOutput(Some(&mut zc), Some(&mut sz2));
+            assert!(!p2.is_null() && sz2 > 0);
+            zc_out.extend_from_slice(std::slice::from_raw_parts(p2, sz2));
+            assert!(RBrotliEncIsFinished(Some(&zc)));
+        }
+        RBrotliEncFreeStreamingEncoder(Some(zc));
+        let mut expected_zc = zc_first;
+        expected_zc.extend_from_slice(zc_second);
+        assert_eq!(decompress(&zc_out, &[]), expected_zc);
+
         RBrotliEncFreeStreamingEncoder(Some(stream));
         assert_eq!(decompress(&taken, &[]), payload);
     }
@@ -860,7 +937,7 @@ mod test {
             assert!(RBrotliEncMaxRequiredSize(Some(&enc), rep.len()) > 96);
             let raw_box = Box::into_raw(vec![MaybeUninit::<u8>::uninit(); 96].into_boxed_slice());
             let base_ptr = raw_box.cast::<MaybeUninit<u8>>();
-            let (mut out_ptr, mut out_len) = (base_ptr, 96usize);
+            let (mut out_ptr, mut out_len) = (base_ptr, MaybeUninit::new(96usize));
             assert!(RBrotliEncCompress(
                 Some(&mut enc),
                 rep.as_ptr(),
@@ -869,6 +946,7 @@ mod test {
                 Some(&mut out_len),
             ));
             assert_eq!(out_ptr, base_ptr);
+            let out_len = out_len.assume_init();
             assert!(out_len > 0 && out_len <= 96);
             let comp_copy: Vec<u8> = (0..out_len)
                 .map(|i| out_ptr.add(i).read().assume_init())
@@ -878,7 +956,7 @@ mod test {
             out_ptr.write(MaybeUninit::new(0xAA));
 
             // Too-small caller buffer (2 bytes) returns `false` without clobbering `out_ptr`.
-            let mut tiny_len = 2usize;
+            let mut tiny_len = MaybeUninit::new(2usize);
             assert!(!RBrotliEncCompress(
                 Some(&mut enc),
                 rep.as_ptr(),
@@ -889,7 +967,7 @@ mod test {
             assert_eq!(out_ptr, base_ptr);
 
             // Non-null `*out_data` with `*out_len > isize::MAX` fails cleanly before slicing.
-            let mut bad_cap = (isize::MAX as usize) + 1;
+            let mut bad_cap = MaybeUninit::new((isize::MAX as usize) + 1);
             assert!(!RBrotliEncCompress(
                 Some(&mut enc),
                 ptr::null(),
@@ -914,7 +992,7 @@ mod test {
 
             // 5. Lengths `> isize::MAX` and `> MAX_RAW_LEN` are rejected without slice UB.
             let over_isize = (isize::MAX as usize) + 1;
-            let (mut out_p, mut out_n) = (ptr::null_mut(), usize::MAX);
+            let (mut out_p, mut out_n) = (ptr::null_mut(), MaybeUninit::uninit());
             assert!(!RBrotliEncCompress(
                 Some(&mut enc),
                 rep.as_ptr(),
@@ -1022,7 +1100,7 @@ mod test {
                     RBrotliEncMaxRequiredSize(Some(&enc), prose.len())
                 );
                 let mut out_ptr: *mut MaybeUninit<u8> = ptr::null_mut();
-                let mut out_len = usize::MAX;
+                let mut out_len = MaybeUninit::uninit();
                 assert!(RBrotliEncCompress(
                     Some(&mut enc),
                     prose.as_ptr(),
@@ -1030,6 +1108,7 @@ mod test {
                     Some(&mut out_ptr),
                     Some(&mut out_len),
                 ));
+                let out_len = out_len.assume_init();
                 let streamed = std::slice::from_raw_parts(out_ptr as *const u8, out_len).to_vec();
                 assert_eq!(decompress(&streamed, &[]), prose);
 

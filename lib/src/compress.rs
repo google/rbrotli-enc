@@ -5014,4 +5014,60 @@ Strict-Transport-Security: max-age=31536000; includeSubDomains
             .unwrap();
         handle.join().unwrap();
     }
+
+    #[test]
+    fn test_q1_to_q5_dict_reuse_isolation_and_large_window_vpos() {
+        let prior = vec![b'A'; miri_or(512, 4096)];
+        let dict_raw = vec![b'A'; miri_or(1024, 8192)];
+        let mut cur = b"AAA_unique_middle_payload_0123456789_".to_vec();
+        cur.extend_from_slice(&[b'A'; 40]);
+        cur.extend_from_slice(b"_tail_xyz_AAA");
+
+        let qs: &[u32] = miri_or(&[1, 5][..], &[1, 2, 3, 4, 5][..]);
+        for &q in qs {
+            let prep = PreparedDictionary::with_lgwin(&dict_raw, q, 22);
+            let mut fresh = Encoder::with_lgwin(q, 22);
+            let fresh_out = fresh
+                .compress_with_dict(&cur, &prep, None)
+                .unwrap()
+                .to_vec();
+            assert_eq!(decompress_brotli_with_dict(&fresh_out, &dict_raw), cur);
+
+            let mut reused = Encoder::with_lgwin(q, 22);
+            let _ = reused.compress(&prior, None).unwrap();
+            let reused_out = reused
+                .compress_with_dict(&cur, &prep, None)
+                .unwrap()
+                .to_vec();
+            assert_eq!(
+                reused_out, fresh_out,
+                "Q{q} reused encoder leaked prior hash-table state into custom dictionary probe"
+            );
+        }
+
+        // Verify Large Window (lgwin=26) + large custom dictionary with Q1 & Q5 does not
+        // overflow 25-bit `pos_bits` or trigger `ensure_vpos_capacity` zero-shift no-op.
+        if !cfg!(miri) {
+            let mut lw_dict = Vec::with_capacity(33 << 20);
+            let pat = b"LargeWindowDictionaryPattern_0123456789abcdef_ABCDEF_";
+            while lw_dict.len() < (33 << 20) {
+                lw_dict.extend_from_slice(pat);
+            }
+            lw_dict.truncate(33 << 20);
+            let mut block = vec![b'B'; 9 << 20];
+            block[..pat.len()].copy_from_slice(pat);
+            block[512..512 + pat.len()].copy_from_slice(pat);
+            for q in [1u32, 5] {
+                let prep = PreparedDictionary::with_lgwin(&lw_dict, q, 26);
+                let mut enc = Encoder::with_lgwin(q, 26);
+                let c1 = enc.compress(&block, None).unwrap().to_vec();
+                assert_eq!(decompress_brotli(&c1), block);
+                let c2 = enc
+                    .compress_with_dict(&block, &prep, None)
+                    .unwrap()
+                    .to_vec();
+                assert_eq!(decompress_brotli_with_dict(&c2, &lw_dict), block);
+            }
+        }
+    }
 }

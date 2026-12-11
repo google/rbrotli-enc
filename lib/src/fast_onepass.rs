@@ -1371,7 +1371,7 @@ def_fast_parse_chunk!(|MODE_PB,
                     let mut d8 =
                         ts.search_and_insert_one_hash64::<MODE_PB>(pp64, pvp, ps, eff_wsize_u32);
                     let mut len8 = if d8 != 0 && d8 != d0 {
-                        eval_8b_match(simd, hd, span, at_p, pw, d8)
+                        eval_8b_match(simd, false, span, at_p, pw, d8)
                     } else {
                         0
                     };
@@ -1488,7 +1488,7 @@ def_fast_parse_chunk!(|MODE_PB,
                                 }
                             }
                         } else {
-                            let len = eval_8b_match(simd, hd, span, at_cur, cur_w, d_main);
+                            let len = eval_8b_match(simd, false, span, at_cur, cur_w, d_main);
                             if len >= 8 {
                                 if !lw {
                                     (hit_pos, match_dist, best_len) = (cur_pos, d_main, len);
@@ -1591,7 +1591,7 @@ def_fast_parse_chunk!(|MODE_PB,
                             if d4 != 0 && d4 != d_main {
                                 let len = eval_short4_match::<_, IS_Q0>(
                                     simd,
-                                    (lw, hd),
+                                    (lw, false),
                                     span,
                                     at_cur,
                                     cur_w,
@@ -1637,6 +1637,7 @@ def_fast_parse_chunk!(|MODE_PB,
                                             s1,
                                             eff_wsize_u32,
                                         );
+                                        let mut d8_1_from_dict = false;
                                         if d8_1 == 0 && hd && cur_pos + 1 < max_dict_pos {
                                             if let Some(d_idx) = span.dict_idx {
                                                 let rem = d_idx.probe4_one(
@@ -1648,12 +1649,19 @@ def_fast_parse_chunk!(|MODE_PB,
                                                 );
                                                 if rem != 0 {
                                                     d8_1 = ((cur_pos + 1) as u32) + rem;
+                                                    d8_1_from_dict = true;
                                                 }
                                             }
                                         }
                                         if d8_1 != 0 {
-                                            let len1 =
-                                                eval_8b_match(simd, hd, span, at_p1, w1, d8_1);
+                                            let len1 = eval_8b_match(
+                                                simd,
+                                                d8_1_from_dict,
+                                                span,
+                                                at_p1,
+                                                w1,
+                                                d8_1,
+                                            );
                                             if len1 > best_len {
                                                 (hit_pos, match_dist, best_len) =
                                                     (cur_pos + 1, d8_1, len1);
@@ -1867,7 +1875,9 @@ fn drive_fast_chunks(
         }
         return;
     }
-    let eff_wsize = effective_window_size(cap_wsize, data.len(), active_dict.len());
+    // Hash tables in `fast_onepass` are never seeded with `active_dict` (dictionary matches come
+    // exclusively from `dict_idx` / `d0` repeat probes), so `eff_wsize` reflects only `data`.
+    let eff_wsize = effective_window_size(cap_wsize, data.len(), 0);
     let (mut need_trailing_empty, mut chunk_start) = (false, range.start);
     while chunk_start < range.end {
         let max_end = (chunk_start + chunk_size).min(range.end);

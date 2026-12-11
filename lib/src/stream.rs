@@ -474,13 +474,20 @@ impl StreamingEncoder {
                 output.write_at(written, chunk);
                 written += chunk.len();
                 if self.has_more_output() {
-                    if op != StreamOp::Process {
-                        self.st.active_op = Some((op, input.len() - consumed));
+                    let stage_tail_zero_copy = output.len() == 0
+                        && consumed == input.len()
+                        && ((op == StreamOp::Flush && !self.st.is_flushed)
+                            || (op == StreamOp::Finish && !self.st.eof_emitted));
+                    if !stage_tail_zero_copy {
+                        if op != StreamOp::Process {
+                            self.st.active_op = Some((op, input.len() - consumed));
+                        }
+                        return mk_res(consumed, written, StreamStatus::HasMoreOutput);
                     }
-                    return mk_res(consumed, written, StreamStatus::HasMoreOutput);
+                } else {
+                    self.out_buf.clear();
+                    self.st.out_pos = 0;
                 }
-                self.out_buf.clear();
-                self.st.out_pos = 0;
             }
 
             // 2. Once EOF has been emitted and fully drained, the stream is finished.
@@ -1476,6 +1483,74 @@ mod tests {
                 assert!(!captured.is_empty(), "sync-flush prefix should be present");
             }
             assert_not_valid_eof(&captured, &format!("flush(fail_flush={fail_flush})"));
+        }
+    }
+
+    #[test]
+    fn test_zero_copy_flush_with_prior_staged_output() {
+        let qs: &[u32] = miri_or(&[0, 5][..], &[0, 1, 5, 10][..]);
+        for &q in qs {
+            let lgwin = miri_or(12, 18);
+            let mut enc = StreamingEncoder::with_lgwin(q, lgwin);
+            let first = make_mixed_corpus(miri_or(1024, enc.engine.step_ingest_cap() + 65_536));
+            let second = b"post-zero-copy-flush-suffix-0123456789abcdef";
+
+            let mut fed_len = 0usize;
+            while !enc.has_more_output() && fed_len < first.len() {
+                let r = enc
+                    .compress_stream(StreamOp::Process, &first[fed_len..], &mut [])
+                    .unwrap();
+                assert!(r.bytes_consumed > 0);
+                assert_eq!(r.bytes_written, 0);
+                fed_len += r.bytes_consumed;
+            }
+            let fed = &first[..fed_len];
+            if !cfg!(miri) {
+                assert!(
+                    enc.has_more_output(),
+                    "Q{q}: expected prior staged output before Flush"
+                );
+            }
+
+            // Immediately request a zero-copy `Flush` without draining prior staged output first.
+            let r2 = enc.compress_stream(StreamOp::Flush, &[], &mut []).unwrap();
+            assert_eq!(r2.bytes_consumed, 0);
+            assert_eq!(r2.bytes_written, 0);
+            let mut wire = enc.take_output(usize::MAX).to_vec();
+            assert!(!wire.is_empty());
+            assert!(!enc.has_more_output());
+            assert!(
+                enc.is_flushed(),
+                "Q{q}: zero-copy Flush must finish flushing after take_output"
+            );
+
+            // Prefix up to sync-flush must already recover `fed` completely.
+            let mut prefix_dec = Vec::new();
+            let mut rdr = brotli_decompressor::Decompressor::new(wire.as_slice(), 4096);
+            let mut tmp = [0u8; 4096];
+            while prefix_dec.len() < fed.len() {
+                let n = std::io::Read::read(&mut rdr, &mut tmp).unwrap();
+                assert!(
+                    n > 0,
+                    "Q{q}: sync-flush prefix stalled before recovering fed"
+                );
+                prefix_dec.extend_from_slice(&tmp[..n]);
+            }
+            assert_eq!(prefix_dec, fed);
+
+            // Subsequent `Process` + zero-copy `Finish` must succeed without `OpChangedWhileFlushing`.
+            let r3 = enc
+                .compress_stream(StreamOp::Process, second, &mut [])
+                .unwrap();
+            assert_eq!(r3.bytes_consumed, second.len());
+            let r4 = enc.compress_stream(StreamOp::Finish, &[], &mut []).unwrap();
+            assert_eq!(r4.status, StreamStatus::HasMoreOutput);
+            wire.extend_from_slice(enc.take_output(usize::MAX));
+            assert!(enc.is_finished());
+
+            let mut expected = fed.to_vec();
+            expected.extend_from_slice(second);
+            assert_eq!(decompress_brotli(&wire), expected);
         }
     }
 }

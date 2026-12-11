@@ -107,7 +107,7 @@ bool RBrotliEncCompress(RBrotliEncoder *encoder,
  * `*out_data` is always read before checking for null and must be initialized (either null or a
  * valid pointer). `*out_len` is overwritten with the total size of the encoded data; when
  * `*out_data` is null, `*out_len` is only written and never read (so it may point to
- * uninitialized memory when called from C, per UCG#414).
+ * uninitialized memory when called from C).
  *
  * From C/C++, non-null `encoder`, `dict`, `out_data`, and `out_len` pointers must be properly
  * aligned, valid for their respective accesses within live allocations for the duration of the
@@ -273,6 +273,12 @@ const uint8_t *RBrotliEncTakeOutput(RBrotliStreamingEncoder *encoder, size_t *si
  * Returns `true` if staged compressed output bytes remain in `encoder`.
  */
 bool RBrotliEncHasMoreOutput(const RBrotliStreamingEncoder *encoder);
+
+/**
+ * Returns `true` if all input ingested so far has been flushed to a byte-aligned `SyncFlush`
+ * boundary and drained from `encoder`'s internal staging buffer.
+ */
+bool RBrotliEncIsFlushed(const RBrotliStreamingEncoder *encoder);
 
 /**
  * Returns `true` if `encoder` has emitted `ISLAST = 1` and drained all staged output.
