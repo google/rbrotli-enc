@@ -178,7 +178,7 @@ pub(crate) const fn iac_sym_from_codes(
     let bits64 = (copy_code & 0x7) | ((ins_code & 0x7) << 3);
     // Specification: 5 Encoding of ... (last table).
     // All values in specification are K * 64, where K = [2, 3, 6, 4, 5, 8, 7, 9, 10],
-    // K - (i + 1) = [1, 1, 3, 0, 0, 2, 0, 1, 2], packed into 2-bit pairs in `0x520D40`.
+    // K - (i + 1) = [1, 1, 3, 0, 0, 2, 0, 1, 1], packed into 2-bit pairs in `0x520D40`.
     let mut offset = 2 * ((copy_code >> 3) + 3 * (ins_code >> 3));
     offset = (offset << 5) + 0x40 + ((0x520D40usize >> offset) & 0xC0);
     let sym = offset | bits64;

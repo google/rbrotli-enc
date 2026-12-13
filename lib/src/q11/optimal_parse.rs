@@ -35,7 +35,7 @@ use super::match_gen::ChunkMatches;
 use super::ChunkEnv;
 
 const COST_INF: u64 = u64::MAX >> 4;
-const PACKED_COST_SHIFT: u32 = 28;
+const PACKED_COST_SHIFT: u32 = 29;
 const PACKED_ID_MASK: u64 = (1u64 << PACKED_COST_SHIFT) - 1;
 const MAX_PACKED_COST: u64 = (u64::MAX >> PACKED_COST_SHIFT) - 1;
 const COST_SLICE_SHIFT: usize = 8; // 256 B cost-regime slices (`<= 4096` per 1 MiB chunk)
@@ -805,7 +805,7 @@ impl<'a> HorizonDispatcher<'a> {
             return;
         }
         let horizon_cap = pos + HORIZON_LEN;
-        if lo_pos <= horizon_cap {
+        if lo_pos <= horizon_cap && (self.s.origins.len() as u64) <= PACKED_ID_MASK {
             let oid = self.s.origins.len() as u64;
             self.s.origins.push(sp.meta);
             let cand_pk = (sp.cost << PACKED_COST_SHIFT) | oid;

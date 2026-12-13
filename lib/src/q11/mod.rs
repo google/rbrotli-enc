@@ -578,7 +578,6 @@ struct PendingMb {
     cmds: Vec<OptimalCommand>,
     trailing: u32,
     plan: MetablockPlan,
-    dirty: bool,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -628,7 +627,6 @@ fn build_merged_pending<'a>(
         cmds,
         trailing,
         plan,
-        dirty: false,
     }
 }
 
@@ -686,15 +684,7 @@ fn process_merge_group<'a>(data: &'a [u8], jobs: Vec<MbJob<'a>>, mcfg: MergeCfg)
                 flush_compressed_run(data, std::mem::take(&mut comp_run), mcfg, &mut out);
                 out.push(MbJob::Uncompressed(raw_slice));
             }
-            MbJob::Compressed(mut p) => {
-                if p.dirty {
-                    p.plan = mcfg.build_plan(
-                        ChunkEnv::new(data, p.start, p.end, 0, &[]),
-                        &p.cmds,
-                        p.trailing,
-                    );
-                    p.dirty = false;
-                }
+            MbJob::Compressed(p) => {
                 comp_run.push(p);
             }
         }
@@ -937,12 +927,9 @@ impl Q11Encoder {
                     emit_jobs.push(MbJob::Uncompressed(&base_env.data[c_start..c_end]));
                     continue;
                 }
-                let (next_actual, mut dirty) =
+                let (next_actual, dirty) =
                     reconcile_chunk_dist_rb(&mut res, assumed[i], self.wave_state.1);
-                if dirty
-                    && plan.exact_compressed_bits.saturating_add(65_536)
-                        > (chunk_len as u64) * 8 + 40
-                {
+                if dirty {
                     plan = MergeCfg(large_window, effort, eff_threads, has_dict).build_plan(
                         base_env.sub(c_start, c_end),
                         &res.commands,
@@ -952,7 +939,6 @@ impl Q11Encoder {
                         emit_jobs.push(MbJob::Uncompressed(&base_env.data[c_start..c_end]));
                         continue;
                     }
-                    dirty = false;
                 }
                 self.wave_state.1 = next_actual;
                 emit_jobs.push(MbJob::Compressed(PendingMb {
@@ -961,7 +947,6 @@ impl Q11Encoder {
                     cmds: res.commands,
                     trailing: res.trailing_literals,
                     plan,
-                    dirty,
                 }));
             }
 

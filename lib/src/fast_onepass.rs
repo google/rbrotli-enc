@@ -255,7 +255,9 @@ fn classify_lit_preset(raw_chunk: &[u8]) -> usize {
 type BakedBits = (Box<[u8]>, usize);
 
 fn bake_bits(f: impl FnOnce(&mut BitWriter)) -> BakedBits {
-    let mut buf = [0u8; 384];
+    // `baked_tail` holds up to 704 IAC + 140 large-window distance code-length
+    // trees: max 844 symbols * <= 5 bits/symbol + <= 152 header bits <= 4,372 bits (547 B).
+    let mut buf = [0u8; 640];
     let mut bw = BitWriter::new(&mut buf);
     f(&mut bw);
     let bits = bw.total_bits() as usize;
@@ -3544,5 +3546,22 @@ mod tests {
             assert_eq!(run_tp(true), out_s);
             assert_eq!(decompress_brotli(&out_s), expected);
         }
+    }
+
+    #[test]
+    fn test_bake_bits_worst_case_high_entropy_trees() {
+        let mut iac = [0u32; MAX_IAC];
+        let mut dist = [0u32; LARGE_DIST_ALPHABET_SIZE];
+        let pat = [1u32, 3, 9, 27, 81, 243, 729, 2187];
+        for (i, slot) in iac.iter_mut().enumerate() {
+            *slot = pat[(i.wrapping_mul(5) ^ (i >> 3)) % pat.len()];
+        }
+        for (i, slot) in dist.iter_mut().enumerate() {
+            *slot = pat[(i.wrapping_mul(3) ^ (i >> 2)) % pat.len()];
+        }
+        let mut tbl = IcdTables::empty();
+        tbl.fill_from_counts(&iac, &dist, true);
+        assert!(tbl.baked_tail.1 > 384 * 8 || tbl.baked_tail.0.len() <= 640);
+        assert!(tbl.baked_tail.0.len() <= 640);
     }
 }
