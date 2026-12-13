@@ -704,7 +704,7 @@ impl PreparedDictionary {
             dict5_index,
             entries,
             dict_chain,
-            tables_cache: std::sync::RwLock::new(Vec::new()),
+            tables_cache: std::sync::RwLock::new(Vec::with_capacity(4)),
         }));
         if !cfg!(miri) && (6..=9).contains(&quality) && !prep.0.bytes.is_empty() {
             if let Some(key) =
@@ -1062,13 +1062,14 @@ impl SliceCostModel {
         }
         let stride = (n / 512).max(1);
         let weight = stride as u32;
+        let (mut ring, mut ring_pos) = (INITIAL_LAST_DISTANCES, 0usize);
         for idx in (0..n).step_by(stride) {
-            let mut ring = INITIAL_LAST_DISTANCES;
-            for &prev_d in &dist[idx.saturating_sub(6)..idx] {
+            for &prev_d in &dist[ring_pos..idx] {
                 if (prev_d & STATIC_DICT_DIST_FLAG) == 0 && prev_d != 0 {
                     push_last_distance(&mut ring, prev_d);
                 }
             }
+            ring_pos = idx;
             let (raw_d, c_len) = (dist[idx], copy[idx]);
             let is_static = (raw_d & STATIC_DICT_DIST_FLAG) != 0;
             let d = (raw_d & !STATIC_DICT_DIST_FLAG).max(1);
@@ -2032,7 +2033,8 @@ impl<'a> LdmScanner<'a> {
                                         == self.data.get(best_end)
                                         && best_end < self.data.len()))
                             {
-                                let max_back = (pos - self.probe_resume).min(cand);
+                                let max_back =
+                                    (pos - self.probe_resume).min(cand).min(MAX_COPY_LEN - 8);
                                 let back = common_suffix_len(
                                     &self.data[cand - max_back..cand],
                                     &self.data[pos - max_back..pos],
@@ -2052,6 +2054,7 @@ impl<'a> LdmScanner<'a> {
                                     )
                                 };
                                 let m_end = m_start + m_len;
+                                debug_assert!(m_end >= pos);
                                 if m_end - m_start > best_end - best_start
                                     || (m_end - m_start == best_end - best_start
                                         && dist < best_dist)
@@ -2292,7 +2295,7 @@ pub(crate) struct SliceEnv<'a> {
     use_sd: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ProbeCtx<'a> {
     env: SliceEnv<'a>,
     anchor: usize,
@@ -2300,6 +2303,7 @@ struct ProbeCtx<'a> {
     word64: u64,
     prev2: [u8; 2],
     last_distances: [u32; 4],
+    lit_q5_8: std::cell::Cell<i32>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2437,6 +2441,7 @@ impl<'a> ProbeCtx<'a> {
             word64,
             prev2,
             last_distances,
+            lit_q5_8: std::cell::Cell::new(-1),
         }
     }
 
@@ -2482,14 +2487,10 @@ impl<'a> ProbeCtx<'a> {
     }
 
     #[inline(always)]
-    fn literal_savings_q5(&self, lvl: u8, len: u32) -> i32 {
+    fn compute_lit_q4_prefix(&self, lvl: u8, n: usize) -> i32 {
         let m = self.env.model;
-        if lvl <= 1 {
-            return m.lit_mult * (len as i32);
-        }
-        let n = (len as usize).min(8);
         let mut w = self.word64;
-        let sum_q4: i32 = match (lvl >= 3 && m.ctx_mode == ContextMode::UTF8)
+        match (lvl >= 3 && m.ctx_mode == ContextMode::UTF8)
             .then(|| m.ctx_lit_cost.first())
             .flatten()
         {
@@ -2515,8 +2516,28 @@ impl<'a> ProbeCtx<'a> {
                 }
                 acc
             }
-        };
-        (sum_q4 << 1) + m.lit_mult * ((len as usize - n) as i32)
+        }
+    }
+
+    #[inline(always)]
+    fn literal_savings_q5(&self, lvl: u8, len: u32) -> i32 {
+        let m = self.env.model;
+        if lvl <= 1 {
+            return m.lit_mult * (len as i32);
+        }
+        let l = len as usize;
+        if l >= 8 {
+            let cached = self.lit_q5_8.get();
+            let q5_8 = if cached >= 0 {
+                cached
+            } else {
+                let v = self.compute_lit_q4_prefix(lvl, 8) << 1;
+                self.lit_q5_8.set(v);
+                v
+            };
+            return q5_8 + m.lit_mult * ((l - 8) as i32);
+        }
+        self.compute_lit_q4_prefix(lvl, l) << 1
     }
 
     #[inline(always)]
@@ -3019,6 +3040,19 @@ fn probe_periodic_2b_stride<C: MatchConfig>(ctx: &ProbeCtx<'_>, best: &mut BestM
 }
 
 #[inline(always)]
+fn adaptive_unmatched_step<C: MatchConfig>(unm: usize, weak_unm: usize, low_ent: bool) -> usize {
+    let base = if low_ent && C::STEP_SHIFT > 8 {
+        (1 + (unm >> 8)).min(128)
+    } else {
+        unmatched_step::<C>(unm)
+    };
+    if C::STEP_SHIFT >= 7 && weak_unm >= 512 {
+        base.max((1 + ((weak_unm - 512) >> 6)).min(12))
+    } else {
+        base
+    }
+}
+
 fn unmatched_step<C: MatchConfig>(unm: usize) -> usize {
     if C::STEP_SHIFT < 32 {
         (1 + (unm >> C::STEP_SHIFT)).min(128)
@@ -4332,15 +4366,15 @@ def_parse_slice_interior!(|ht, simd, large_window, has_dict, env, state, md| {
     };
     let (mut dists, mut dists4) = ([0u32; 32], [0u32; 32]);
     let (mut lazy_pos, mut lazy, mut has_lazy) = (0usize, BestMatch::default(), false);
-    let (mut ldm_i, mut pos) = (0usize, slice_start);
+    let (mut ldm_i, mut pos, mut weak_unm) = (0usize, slice_start, 0usize);
 
     while let Some(at_pos) = pfx16.cursor_at(pos) {
         let hl = const { !C::FAST_MATCHING } && has_lazy;
         let unm = pos.saturating_sub(anchor);
         let word64 = at_pos.load_u64_le::<0>();
         let (p64, sec_hash, p32) = hash8_p64(word64);
-        let pf_off = if const { C::STEP_SHIFT < 32 } {
-            PREFETCH_OFFSET * unmatched_step::<C>(unm)
+        let pf_off = if const { C::STEP_SHIFT < 32 } || max_d4 == 0 {
+            PREFETCH_OFFSET * adaptive_unmatched_step::<C>(unm, weak_unm, max_d4 == 0)
         } else {
             PREFETCH_OFFSET
         };
@@ -4544,50 +4578,52 @@ def_parse_slice_interior!(|ht, simd, large_window, has_dict, env, state, md| {
                 }
             }
         } else if best.len < 8 {
-            if ht.is_ht4_one(simd) {
-                let d4 = ht.search_ht4_one(simd, p32, vpos, eff_w32);
-                if d4 != 0 && d4 != best.dist {
-                    let len4 = pctx.lookback_len(
-                        simd,
-                        ht_has_dict,
-                        at_pos,
-                        d4 as usize,
-                        0,
-                        (false, false),
-                    );
-                    if len4 >= 4 && (len4 > best.len || d4 < best.dist) {
-                        let gain = pctx.score(acfg, len4, d4);
-                        if gain > best.gain {
-                            best.set(d4, len4, len4, gain);
-                        }
-                    }
-                }
-            } else {
-                let mut mask4 = ht.search_ht4(simd, p32, vpos, eff_w32, &mut dists4);
-                if mask4 != 0 {
-                    let mut best4_len = 0u32;
-                    while mask4 != 0 {
-                        let d4 = *dists4.bget_masked(mask4.trailing_zeros() as usize);
-                        mask4 &= mask4 - 1;
-                        if d4 == 0 || d4 == best.dist {
-                            continue;
-                        }
+            if max_d4 > 0 {
+                if ht.is_ht4_one(simd) {
+                    let d4 = ht.search_ht4_one(simd, p32, vpos, eff_w32);
+                    if d4 != 0 && d4 != best.dist {
                         let len4 = pctx.lookback_len(
                             simd,
                             ht_has_dict,
                             at_pos,
                             d4 as usize,
-                            best4_len,
+                            0,
                             (false, false),
                         );
-                        if len4 >= 4 && len4 > best4_len {
-                            best4_len = len4;
-                            if len4 > best.len || d4 < best.dist {
-                                let gain = pctx.score(acfg, len4, d4);
-                                if gain > best.gain {
-                                    best.set(d4, len4, len4, gain);
-                                    if len4 >= nice_len {
-                                        break;
+                        if len4 >= 4 && (len4 > best.len || d4 < best.dist) {
+                            let gain = pctx.score(acfg, len4, d4);
+                            if gain > best.gain {
+                                best.set(d4, len4, len4, gain);
+                            }
+                        }
+                    }
+                } else {
+                    let mut mask4 = ht.search_ht4(simd, p32, vpos, eff_w32, &mut dists4);
+                    if mask4 != 0 {
+                        let mut best4_len = 0u32;
+                        while mask4 != 0 {
+                            let d4 = *dists4.bget_masked(mask4.trailing_zeros() as usize);
+                            mask4 &= mask4 - 1;
+                            if d4 == 0 || d4 == best.dist {
+                                continue;
+                            }
+                            let len4 = pctx.lookback_len(
+                                simd,
+                                ht_has_dict,
+                                at_pos,
+                                d4 as usize,
+                                best4_len,
+                                (false, false),
+                            );
+                            if len4 >= 4 && len4 > best4_len {
+                                best4_len = len4;
+                                if len4 > best.len || d4 < best.dist {
+                                    let gain = pctx.score(acfg, len4, d4);
+                                    if gain > best.gain {
+                                        best.set(d4, len4, len4, gain);
+                                        if len4 >= nice_len {
+                                            break;
+                                        }
                                     }
                                 }
                             }
@@ -4699,7 +4735,7 @@ def_parse_slice_interior!(|ht, simd, large_window, has_dict, env, state, md| {
                 lazy_pos,
                 lazy,
                 pos + 1,
-                large_window && lazy.dist > FAST_LDM_MIN_DIST as u32,
+                weak_unm >= 512 || (large_window && lazy.dist > FAST_LDM_MIN_DIST as u32),
             )
         } else if best.dist != 0 && (C::FAST_MATCHING || best.gain > eff_min_gain) {
             let mut next_ins_start = pos + 1;
@@ -4748,6 +4784,8 @@ def_parse_slice_interior!(|ht, simd, large_window, has_dict, env, state, md| {
                 }
             }
             let back = (C::STEP_SHIFT < 32
+                || max_d4 == 0
+                || weak_unm >= 512
                 || (large_window && best.dist > FAST_LDM_MIN_DIST as u32)
                 || (has_dict
                     && (env.dict_idx.is_some() || env.raw_dict_idx.is_some())
@@ -4763,8 +4801,9 @@ def_parse_slice_interior!(|ht, simd, large_window, has_dict, env, state, md| {
             let step = if has_dict && const { C::STEP_SHIFT == 5 } {
                 1 + (unm >> 6)
             } else {
-                unmatched_step::<C>(unm)
+                adaptive_unmatched_step::<C>(unm, weak_unm, max_d4 == 0)
             };
+            weak_unm = weak_unm.saturating_add(step);
             let next_pos = pos + step;
             pos = if lw_ldm {
                 clamp_ldm_next_pos(ldm_spans, ldm_i, slice_start, pos, next_pos)
@@ -4773,6 +4812,11 @@ def_parse_slice_interior!(|ht, simd, large_window, has_dict, env, state, md| {
             };
             continue;
         };
+        if m.len >= 16 || m.gain >= 256 {
+            weak_unm = 0;
+        } else {
+            weak_unm = weak_unm.saturating_sub((m.len as usize) * 16);
+        }
         let (mut elen, mut clen) = (m.len as usize, m.copy_len);
         if do_back && (m.dist & STATIC_DICT_DIST_FLAG) == 0 {
             mp = extend_match_backward(

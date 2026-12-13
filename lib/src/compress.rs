@@ -232,7 +232,9 @@ fn refresh_cost_model<C: MatchConfig>(
         } else {
             let h_fp16 = context::slice_entropy_fp16(&lv1_hist.data, lv1_hist.total)
                 / (lv1_hist.total as u64);
-            (((h_fp16 + 1024) >> 11) as i32 + 8).clamp(40, 252)
+            let raw = ((h_fp16 + 1024) >> 11) as i32;
+            let bias = ((raw - 80) >> 1).clamp(0, 8);
+            (raw + bias).clamp(40, 252)
         };
         cost_model.update_scalars_from_lit_mult::<C>(lm, eff_wsize);
     } else if C::COST_MODEL_LEVEL >= 2 {
@@ -397,11 +399,16 @@ struct FlushCfg {
     cost_model_level: u8,
     max_lit_clusters: usize,
     large_window: bool,
+    has_dict: bool,
 }
 
 impl FlushCfg {
     #[inline(always)]
-    const fn from_qcfg<C: MatchConfig>(qcfg: QualityCfg, large_window: bool) -> Self {
+    const fn from_qcfg<C: MatchConfig>(
+        qcfg: QualityCfg,
+        large_window: bool,
+        has_dict: bool,
+    ) -> Self {
         Self {
             multi_context: C::MULTI_CONTEXT,
             ctx_block_split: qcfg.ctx_block_split,
@@ -411,6 +418,7 @@ impl FlushCfg {
             cost_model_level: C::COST_MODEL_LEVEL,
             max_lit_clusters: qcfg.max_lit_clusters as usize,
             large_window,
+            has_dict,
         }
     }
 }
@@ -1480,7 +1488,7 @@ impl MetablockData {
             base_max_lit_trees: cfg.max_lit_clusters,
             effort: if cfg.two_step_lazy { 9 } else { 8 },
             num_threads: 1,
-            has_dict: false,
+            has_dict: cfg.has_dict,
         };
         if let Some(plan) =
             try_plan_metablock(full_data, mb_start, mb_end, cmds, trailing_literals, opts)
@@ -1927,7 +1935,7 @@ impl MidState {
         large_window: bool,
         has_dict: bool,
     ) -> FlushCfg {
-        let mut cfg = FlushCfg::from_qcfg::<C>(qcfg, large_window);
+        let mut cfg = FlushCfg::from_qcfg::<C>(qcfg, large_window, has_dict);
         if !self.md.use_lit_ctx {
             cfg.multi_context = false;
         }
@@ -3808,7 +3816,7 @@ Strict-Transport-Security: max-age=31536000; includeSubDomains
         md.dist_ring = INITIAL_LAST_DISTANCES;
         let mut dist_counts = [[0u32; MAX_HUFFMAN_ALPHABET]; 2];
         let (npostfix, ndirect) = md.select_distance_params(
-            FlushCfg::from_qcfg::<ArchQ56>(QualityCfg::Q6, false),
+            FlushCfg::from_qcfg::<ArchQ56>(QualityCfg::Q6, false, false),
             &mut Vec::new(),
             &mut dist_counts,
         );
