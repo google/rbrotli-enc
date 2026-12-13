@@ -11,6 +11,9 @@ members = [
 ]
 resolver = "2"
 
+[workspace.package]
+rust-version = "1.99.0"
+
 [profile.release]
 debug = "line-tables-only"
 codegen-units = 1
