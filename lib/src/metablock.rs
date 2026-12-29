@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::huffman::{ContextMap, HuffmanCode};
+use crate::huffman::{ContextMap, HuffmanCode, HuffmanScratch};
 use lsb_bitwriter::BitWriter;
 
 #[derive(Debug)]
@@ -164,6 +164,11 @@ pub struct Header<'a> {
 
 impl<'a> Header<'a> {
     pub fn write(&self, bw: &mut BitWriter) {
+        let mut scratch = HuffmanScratch::default();
+        self.write_with_scratch(bw, &mut scratch);
+    }
+
+    pub fn write_with_scratch(&self, bw: &mut BitWriter, scratch: &mut HuffmanScratch) {
         bw.write(1, self.islast as u64);
         if self.islast {
             bw.write(1, self.islastempty as u64);
@@ -220,18 +225,59 @@ impl<'a> Header<'a> {
             self.distance_cmap.write(bw, self.distance_codes.len())
         }
         for code in self.literals_codes.iter() {
-            code.write(bw);
+            code.write_with_scratch(bw, scratch);
         }
         debug_assert_eq!(
             self.insert_and_copy_codes.len() as u64,
             self.insert_and_copy.num
         );
         for code in self.insert_and_copy_codes.iter() {
-            code.write(bw);
+            code.write_with_scratch(bw, scratch);
         }
         for code in self.distance_codes.iter() {
-            code.write(bw);
+            code.write_with_scratch(bw, scratch);
         }
+    }
+
+    /// Writes a non-last, compressed metablock header with a single block type and single Huffman
+    /// tree per alphabet without allocating temporary `Vec`s.
+    pub fn write_single_tree(
+        len: usize,
+        context_mode: ContextMode,
+        lit_code: &HuffmanCode<'_>,
+        iac_code: &HuffmanCode<'_>,
+        dist_code: &HuffmanCode<'_>,
+        bw: &mut BitWriter,
+        scratch: &mut HuffmanScratch,
+    ) {
+        bw.write(1, 0); // islast = false
+        match len {
+            0 => panic!("invalid 0 len"),
+            x if x <= (1 << 16) => {
+                bw.write(2, 0b00);
+                bw.write(16, (len - 1) as u64);
+            }
+            x if x <= (1 << 20) => {
+                bw.write(2, 0b01);
+                bw.write(20, (len - 1) as u64);
+            }
+            x if x <= (1 << 24) => {
+                bw.write(2, 0b10);
+                bw.write(24, (len - 1) as u64);
+            }
+            _ => panic!("invalid len {}", len),
+        }
+        bw.write(1, 0); // isuncompressed = false
+                        // 1 block type for literals, insert_and_copy, and distance (each encodes as 1 bit = 0).
+        bw.write(3, 0);
+        bw.write(2, 0); // npostfix = 0
+        bw.write(4, 0); // ndirect = 0
+        context_mode.write(bw);
+        write_header_count(1, bw); // 1 literal tree
+        write_header_count(1, bw); // 1 distance tree
+        lit_code.write_with_scratch(bw, scratch);
+        iac_code.write_with_scratch(bw, scratch);
+        dist_code.write_with_scratch(bw, scratch);
     }
 }
 
@@ -294,5 +340,63 @@ mod tests {
         // If an extra `isuncompressed` bit had been emitted at bit 20, the codes would shift
         // left by 1 bit (`[0x01, 0x00, 0x00, 0x00, 0x44, 0x04]`).
         assert_eq!(bytes, &[0x01, 0x00, 0x00, 0x00, 0x22, 0x02]);
+    }
+
+    #[test]
+    fn test_header_write_single_tree_matches_header_write() {
+        let mut lit_counts = [0u32; 256];
+        for i in [b'a', b'b', b'c', b'e', b' ', b'\n', b'{', b'}', b'"', b':'] {
+            lit_counts[i as usize] = (i as u32 % 17) + 1;
+        }
+        let mut iac_counts = [0u32; 704];
+        for i in [0usize, 1, 2, 5, 12, 33, 64, 128, 300, 600] {
+            iac_counts[i] = (i as u32 % 23) + 1;
+        }
+        let mut dist_counts = [0u32; 64];
+        for i in [0usize, 1, 2, 3, 4, 10, 20, 40] {
+            dist_counts[i] = (i as u32 % 11) + 1;
+        }
+
+        let mut scratch = HuffmanScratch::default();
+        for &(len, cm) in &[
+            (1usize, ContextMode::LSB6),
+            (1 << 16, ContextMode::MSB6),
+            ((1 << 16) + 1, ContextMode::UTF8),
+            ((1 << 20) + 1, ContextMode::Signed),
+        ] {
+            let mut lit_buf = [HuffmanCodeEntry::default(); 512];
+            let mut iac_buf = vec![HuffmanCodeEntry::default(); 1408];
+            let mut dist_buf = [HuffmanCodeEntry::default(); 128];
+            let header = Header {
+                len,
+                ndirect: 0,
+                context_mode: vec![cm],
+                literals_codes: vec![HuffmanCode::from_counts(&lit_counts, 15, &mut lit_buf).1],
+                insert_and_copy_codes: vec![
+                    HuffmanCode::from_counts(&iac_counts, 15, &mut iac_buf).1,
+                ],
+                distance_codes: vec![HuffmanCode::from_counts(&dist_counts, 15, &mut dist_buf).1],
+                ..Default::default()
+            };
+            let mut out1 = [0u8; 512];
+            let mut bw1 = BitWriter::new(&mut out1);
+            header.write(&mut bw1);
+            let b1 = bw1.finalize().to_vec();
+
+            let mut out2 = [0u8; 512];
+            let mut bw2 = BitWriter::new(&mut out2);
+            Header::write_single_tree(
+                len,
+                cm,
+                &header.literals_codes[0],
+                &header.insert_and_copy_codes[0],
+                &header.distance_codes[0],
+                &mut bw2,
+                &mut scratch,
+            );
+            let b2 = bw2.finalize().to_vec();
+
+            assert_eq!(b1, b2, "mismatch for len={len}, cm={cm:?}");
+        }
     }
 }
