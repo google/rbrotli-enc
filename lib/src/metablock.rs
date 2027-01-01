@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::huffman::{ContextMap, HuffmanCode};
+use crate::huffman::{ContextMap, HuffmanCode, HuffmanScratch};
 use lsb_bitwriter::BitWriter;
 
 #[derive(Debug)]
@@ -34,6 +34,7 @@ impl<'a> Default for BlockTypeInfo<'a> {
     }
 }
 
+#[inline]
 fn write_header_count(count: u64, bw: &mut BitWriter) {
     match count {
         0 => panic!("invalid block type count"),
@@ -112,11 +113,12 @@ impl<'a> BlockTypeInfo<'a> {
         (hufn + SYM_EB_COUNT[sym] as usize, (eb << hufn) | hufb)
     }
 
-    pub fn write(&self, bw: &mut BitWriter) {
+    #[inline]
+    pub(crate) fn write(&self, bw: &mut BitWriter, scratch: &mut HuffmanScratch) {
         write_header_count(self.num, bw);
         if self.num >= 2 {
-            self.block_type_code.write(bw);
-            self.block_count_code.write(bw);
+            self.block_type_code.write(bw, scratch);
+            self.block_count_code.write(bw, scratch);
             let (bcn, bcb) = self.encode_block_count(self.first_num);
             bw.write(bcn, bcb);
         }
@@ -133,6 +135,7 @@ pub enum ContextMode {
 }
 
 impl ContextMode {
+    #[inline]
     fn write(&self, bw: &mut BitWriter) {
         match self {
             ContextMode::LSB6 => bw.write(2, 0b00),
@@ -154,16 +157,17 @@ pub struct Header<'a> {
     pub distance: BlockTypeInfo<'a>,
     pub npostfix: u8,
     pub ndirect: u8,
-    pub context_mode: Vec<ContextMode>,
-    pub literals_codes: Vec<HuffmanCode<'a>>,
-    pub literals_cmap: ContextMap,
-    pub insert_and_copy_codes: Vec<HuffmanCode<'a>>,
-    pub distance_codes: Vec<HuffmanCode<'a>>,
-    pub distance_cmap: ContextMap,
+    pub context_mode: &'a [ContextMode],
+    pub literals_codes: &'a [HuffmanCode<'a>],
+    pub literals_cmap: ContextMap<'a>,
+    pub insert_and_copy_codes: &'a [HuffmanCode<'a>],
+    pub distance_codes: &'a [HuffmanCode<'a>],
+    pub distance_cmap: ContextMap<'a>,
 }
 
 impl<'a> Header<'a> {
-    pub fn write(&self, bw: &mut BitWriter) {
+    #[inline]
+    pub(crate) fn write(&self, bw: &mut BitWriter, scratch: &mut HuffmanScratch) {
         bw.write(1, self.islast as u64);
         if self.islast {
             bw.write(1, self.islastempty as u64);
@@ -199,38 +203,40 @@ impl<'a> Header<'a> {
         } else {
             assert!(!self.isuncompressed);
         }
-        self.literals.write(bw);
-        self.insert_and_copy.write(bw);
-        self.distance.write(bw);
+        self.literals.write(bw, scratch);
+        self.insert_and_copy.write(bw, scratch);
+        self.distance.write(bw, scratch);
         bw.write(2, self.npostfix as u64);
         assert!(self.ndirect & ((1 << self.npostfix) - 1) == 0);
         bw.write(4, (self.ndirect >> self.npostfix) as u64);
         assert_eq!(self.context_mode.len(), self.literals.num as usize);
-        for cm in &self.context_mode {
+        for cm in self.context_mode {
             cm.write(bw);
         }
         write_header_count(self.literals_codes.len() as u64, bw);
         if self.literals_codes.len() >= 2 {
             self.literals_cmap.check(self.literals_codes.len());
-            self.literals_cmap.write(bw, self.literals_codes.len());
+            self.literals_cmap
+                .write(bw, self.literals_codes.len(), scratch);
         }
         write_header_count(self.distance_codes.len() as u64, bw);
         if self.distance_codes.len() >= 2 {
             self.distance_cmap.check(self.distance_codes.len());
-            self.distance_cmap.write(bw, self.distance_codes.len())
+            self.distance_cmap
+                .write(bw, self.distance_codes.len(), scratch);
         }
         for code in self.literals_codes.iter() {
-            code.write(bw);
+            code.write(bw, scratch);
         }
         debug_assert_eq!(
             self.insert_and_copy_codes.len() as u64,
             self.insert_and_copy.num
         );
         for code in self.insert_and_copy_codes.iter() {
-            code.write(bw);
+            code.write(bw, scratch);
         }
         for code in self.distance_codes.iter() {
-            code.write(bw);
+            code.write(bw, scratch);
         }
     }
 }
@@ -245,7 +251,8 @@ mod tests {
         let mut counts = [0u32; 26];
         counts[0] = 100;
         let mut hbuf = [HuffmanCodeEntry::default(); 52];
-        let (_, code) = HuffmanCode::from_counts(&counts, 15, &mut hbuf);
+        let mut scratch = HuffmanScratch::default();
+        let (_, code) = HuffmanCode::from_counts(&counts, 15, &mut hbuf, &mut scratch.tree);
         let bti = BlockTypeInfo {
             num: 2,
             block_count_code: code,
@@ -271,20 +278,24 @@ mod tests {
         let mut iac_buf = [HuffmanCodeEntry::default(); 2];
         let mut lit_buf = [HuffmanCodeEntry::default(); 2];
         let mut dist_buf = [HuffmanCodeEntry::default(); 2];
+        let mut scratch = HuffmanScratch::default();
+        let lit_codes = [HuffmanCode::from_counts(&[1], 15, &mut lit_buf, &mut scratch.tree).1];
+        let iac_codes = [HuffmanCode::from_counts(&[1], 15, &mut iac_buf, &mut scratch.tree).1];
+        let dist_codes = [HuffmanCode::from_counts(&[1], 15, &mut dist_buf, &mut scratch.tree).1];
         let header = Header {
             islast: true,
             islastempty: false,
             len: 1,
             isuncompressed: false,
-            context_mode: vec![ContextMode::LSB6],
-            literals_codes: vec![HuffmanCode::from_counts(&[1], 15, &mut lit_buf).1],
-            insert_and_copy_codes: vec![HuffmanCode::from_counts(&[1], 15, &mut iac_buf).1],
-            distance_codes: vec![HuffmanCode::from_counts(&[1], 15, &mut dist_buf).1],
+            context_mode: &[ContextMode::LSB6],
+            literals_codes: &lit_codes,
+            insert_and_copy_codes: &iac_codes,
+            distance_codes: &dist_codes,
             ..Default::default()
         };
         let mut out = [0u8; 32];
         let mut bw = BitWriter::new(&mut out);
-        header.write(&mut bw);
+        header.write(&mut bw, &mut scratch);
         let bytes = bw.finalize();
         // Bitstream for islast=1, islastempty=0, len=1 (mnibbles=00, len-1=0 in 16 bits),
         // NO isuncompressed bit, followed by 3 singleton block counts (0, 0, 0),

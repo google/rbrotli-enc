@@ -14,7 +14,7 @@
 
 use crate::{
     hashtable::HashTable,
-    huffman::{ContextMap, HuffmanCode, HuffmanCodeEntry},
+    huffman::{HuffmanCode, HuffmanCodeEntry, HuffmanScratch},
     map_to_sym::{
         distance_to_sym_and_bits_simd, insert_copy_len_to_sym_and_bits,
         insert_copy_len_to_sym_and_bits_simd,
@@ -46,6 +46,7 @@ struct HistogramBuffers {
     iac_hist: BoxedHugePageArray<u32, IAC_HIST_BUF_SIZE>,
     dist_hist: [u32; MAX_DIST],
     lit_hist: LiteralHistogram,
+    huff_scratch: HuffmanScratch,
 }
 
 pub struct MetablockData {
@@ -403,13 +404,6 @@ impl MetablockData {
     #[inline]
     #[target_feature(enable = "sse,sse2,sse3,ssse3,sse4.1,sse4.2,avx,avx2")]
     fn write(&mut self, bw: &mut BitWriter, histo_buf: &mut HistogramBuffers, count: usize) {
-        let mut header = metablock::Header {
-            len: count,
-            ndirect: 0,
-            context_mode: vec![self.context_mode],
-            ..Default::default()
-        };
-
         histo_buf.iac_hist.fill(0);
         histo_buf.dist_hist.fill(0);
         histo_buf.lit_hist.data.fill(0);
@@ -438,18 +432,21 @@ impl MetablockData {
         }
 
         let mut buf = &mut self.histogram_buf[..];
-        let mut code;
-        (buf, code) = HuffmanCode::from_counts(&iac_hist[..MAX_IAC], 15, buf);
-        header.insert_and_copy_codes.push(code);
-
-        header.distance_cmap = ContextMap::new(&[0, 0, 0, 0]);
-        (buf, code) = HuffmanCode::from_counts(dist_hist, 15, buf);
-        header.distance_codes.push(code);
-
-        header.literals_cmap = ContextMap::new(&[0; 64]);
-        (_, code) = HuffmanCode::from_counts(&lit_hist.data, 15, buf);
-        header.literals_codes.push(code);
-        header.write(bw);
+        let huff_scratch = &mut histo_buf.huff_scratch;
+        let (iac_code, dist_code, lit_code);
+        (buf, iac_code) =
+            HuffmanCode::from_counts(&iac_hist[..MAX_IAC], 15, buf, &mut huff_scratch.tree);
+        (buf, dist_code) = HuffmanCode::from_counts(dist_hist, 15, buf, &mut huff_scratch.tree);
+        (_, lit_code) = HuffmanCode::from_counts(&lit_hist.data, 15, buf, &mut huff_scratch.tree);
+        metablock::Header {
+            len: count,
+            context_mode: &[self.context_mode],
+            literals_codes: &[lit_code],
+            insert_and_copy_codes: &[iac_code],
+            distance_codes: &[dist_code],
+            ..Default::default()
+        }
+        .write(bw, huff_scratch);
 
         self.write_bits(bw);
     }
@@ -522,6 +519,7 @@ impl<
                 },
                 iac_hist: BoxedHugePageArray::new_zeroed(),
                 dist_hist: [0; MAX_DIST],
+                huff_scratch: HuffmanScratch::default(),
             },
             bwbuf: vec![],
         }
@@ -648,7 +646,7 @@ impl<
             islastempty: true,
             ..Default::default()
         };
-        header.write(&mut bw);
+        header.write(&mut bw, &mut self.hb.huff_scratch);
         Some(bw.finalize())
     }
 }
