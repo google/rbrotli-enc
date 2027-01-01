@@ -435,19 +435,18 @@ impl MetablockData {
         let huff_scratch = &mut histo_buf.huff_scratch;
         let (iac_code, dist_code, lit_code);
         (buf, iac_code) =
-            HuffmanCode::from_counts_with_scratch(&iac_hist[..MAX_IAC], 15, buf, huff_scratch);
-        (buf, dist_code) = HuffmanCode::from_counts_with_scratch(dist_hist, 15, buf, huff_scratch);
-        (_, lit_code) =
-            HuffmanCode::from_counts_with_scratch(&lit_hist.data, 15, buf, huff_scratch);
-        metablock::Header::write_single_tree(
-            count,
-            self.context_mode,
-            &lit_code,
-            &iac_code,
-            &dist_code,
-            bw,
-            huff_scratch,
-        );
+            HuffmanCode::from_counts(&iac_hist[..MAX_IAC], 15, buf, &mut huff_scratch.tree);
+        (buf, dist_code) = HuffmanCode::from_counts(dist_hist, 15, buf, &mut huff_scratch.tree);
+        (_, lit_code) = HuffmanCode::from_counts(&lit_hist.data, 15, buf, &mut huff_scratch.tree);
+        metablock::Header {
+            len: count,
+            context_mode: &[self.context_mode],
+            literals_codes: &[lit_code],
+            insert_and_copy_codes: &[iac_code],
+            distance_codes: &[dist_code],
+            ..Default::default()
+        }
+        .write(bw, huff_scratch);
 
         self.write_bits(bw);
     }
@@ -647,7 +646,7 @@ impl<
             islastempty: true,
             ..Default::default()
         };
-        header.write(&mut bw);
+        header.write(&mut bw, &mut self.hb.huff_scratch);
         Some(bw.finalize())
     }
 }
